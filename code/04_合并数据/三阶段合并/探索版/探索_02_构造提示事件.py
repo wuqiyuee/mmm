@@ -408,10 +408,9 @@ print("候选公司对：", candidates.shape)
 display(candidates.head())
 
 
-# %% 02. 选择当前口径；行业排名口径可切换提示公司清洗状态
+# %% 02. 选择当前提示口径
 CURRENT_DEFINITION = "size95"  # 当前提示口径：市值95分位
 CURRENT_TOP_N = None          # 行业名额：此口径不使用
-INDUSTRY_CUE_CLEANED = False  # 行业提示公司是否要求基础样本资格
 if CURRENT_DEFINITION not in {"size90", "size95", "hs300", "industry_top"}:
     raise ValueError("提示口径只能为市值90分位、市值95分位、沪深300或行业排名。")
 if CURRENT_DEFINITION == "industry_top" and CURRENT_TOP_N not in (2, 4, 5, 10):
@@ -705,8 +704,6 @@ display(mm.head())
 if CURRENT_DEFINITION == "industry_top":
     top_n = int(CURRENT_TOP_N)
     rank_eligible = mm["rankingIndustryRank"].notna() & mm["rankingIndustryRank"].le(top_n)
-    if INDUSTRY_CUE_CLEANED:
-        rank_eligible &= mm["rankingBaseSampleEligible"].eq(1)
     mm["mainCueEligible"] = rank_eligible.fillna(False).astype("int8")
     eligible = mm["rankingIndustryRank"].notna() & mm["mktcap_tm3"].gt(0)
     mm["size90plus"] = (eligible & (mm["mktcap_tm3"] > mm["marketCap_90th_percentile"])).astype("int8")
@@ -1218,7 +1215,7 @@ summary = {
         "size95": 0.95,
     }.get(CURRENT_DEFINITION),
     "industry_top_n": CURRENT_TOP_N,
-    "industry_cue_cleaned": INDUSTRY_CUE_CLEANED if CURRENT_DEFINITION == "industry_top" else None,
+    "industry_cue_cleaned": False if CURRENT_DEFINITION == "industry_top" else None,
     "grain": "StkcdRecall × date",
     "rows": int(len(events)),
     "eligible_pair_rows": int(len(cue_pairs)),

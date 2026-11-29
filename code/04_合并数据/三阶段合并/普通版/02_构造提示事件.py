@@ -1,7 +1,8 @@
-"""第二阶段：独立构造四种口径的提示事件。
+"""第二阶段：构造提示事件，支持单独运行行业前6名。
 
 输入第一阶段的公司对明细，输出被提示公司×事件交易日的提示事件和合格公司对。
-市值90分位、沪深300、行业前4名和行业前5名使用相同聚合、盈余惊喜分母和机制算法。
+默认批量处理市值90和95分位、沪深300、行业前2、4、5和10名。
+指定 --industry-top-n 6 时，只构造行业前6名的提示事件。
 所需计算实现均在本文件；仅导入标准库和数据处理库，不加载任何项目脚本。
 行业口径只读取正式日度资格面板，核对完成摘要后匹配资格、市值和事件日行业。
 内部主提示字段保留历史名称，实际口径由cueDefinition（提示口径）记录。
@@ -10,6 +11,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -18,7 +20,8 @@ import pandas as pd
 
 
 TOP_NS = (2, 4, 5, 10)
-INDUSTRY_CUE_POLICIES = ("unclean", "clean")
+TOP6_N = 6
+TOP6_LABEL = f"行业前{TOP6_N}名_提示公司未清洗"
 SUE_DENOMINATOR_MODE = "nonmissing_sue"
 TOP_MOVER_MODE = "any"
 START_YEAR = 2005
@@ -1068,13 +1071,9 @@ def check_cue_rank_bounds(mm, top_ns, audit_dir):
         stop_with_audit(mm.loc[unknown], audit_dir, "提示公司行业名次待核对.csv", "提示公司行业名次缺失")
 
 
-def add_industry_cue_flags(mm, top_n, cue_policy="unclean"):
-    if cue_policy not in INDUSTRY_CUE_POLICIES:
-        raise ValueError(f"未知提示公司清洗口径：{cue_policy}")
+def add_industry_cue_flags(mm, top_n):
     rank = pd.to_numeric(mm["rankingIndustryRank"], errors="coerce")
     main = rank.le(int(top_n)).fillna(False)
-    if cue_policy == "clean":
-        main &= mm["rankingBaseSampleEligible"].eq(1)
     mm["mainCueEligible"] = main.astype("int8")
     eligible = mm["mainCueEligible"].eq(1)
     mm["size90plus"] = (eligible & (mm["mktcap_tm3"] > mm["marketCap_90th_percentile"])).astype("int8")
@@ -1111,7 +1110,6 @@ def prepare_definition_candidates(
     definition: str,
     top_n: int | None = None,
     industry_daily: pd.DataFrame | None = None,
-    cue_policy: str = "unclean",
 ) -> pd.DataFrame:
     """只改变本阶段主提示资格与行业筛选，返回公司对明细。"""
     if definition not in {"size90", "size95", "hs300", "industry_top"}:
@@ -1128,7 +1126,8 @@ def prepare_definition_candidates(
         )
         if industry_daily is None:
             industry_daily = load_industry_daily_for_candidates(root, candidates, calendar)
-        audit_dir = stage_root(root) / "提示事件" / f"行业前{top_n}名" / "核对清单"
+        audit_label = TOP6_LABEL if top_n == TOP6_N else f"行业前{top_n}名"
+        audit_dir = stage_root(root) / "提示事件" / audit_label / "核对清单"
         # 行业分支的排名市值与权重统一来自含金融公司的排名源。
         # 先移除第一阶段的同名市值列，避免合并后出现重名后缀。
         mm = mm.drop(columns=["mktcap_tm3", "float_mktcap_tm3"], errors="ignore")
@@ -1202,10 +1201,9 @@ def add_cue_variables(
     mm: pd.DataFrame,
     definition: str,
     top_n: int | None,
-    cue_policy: str = "unclean",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     if definition == "industry_top":
-        mm = add_industry_cue_flags(mm, top_n=top_n, cue_policy=cue_policy)
+        mm = add_industry_cue_flags(mm, top_n=top_n)
     else:
         mm = add_size_groups_and_basic_cues(mm, cue_definition=definition)
     mm = add_strong_memory_cues(mm, top_mover_mode=TOP_MOVER_MODE)
@@ -1221,19 +1219,18 @@ def add_definition_metadata(
     cue_pairs: pd.DataFrame,
     definition: str,
     top_n: int | None,
-    cue_policy: str = "unclean",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """统一不同口径的提示事件和合格公司对字段。"""
     events = events.copy()
     events["cueDefinition"] = definition
-    events["industryCuePolicy"] = cue_policy if definition == "industry_top" else pd.NA
+    events["industryCuePolicy"] = "unclean" if definition == "industry_top" else pd.NA
     events["industryTopN"] = int(top_n) if top_n is not None else pd.NA
     events["cueColumn"] = "quarterLag1size90plus"
     events["date"] = pd.to_datetime(events["date"])
 
     cue_pairs = cue_pairs.copy()
     cue_pairs["cueDefinition"] = definition
-    cue_pairs["industryCuePolicy"] = cue_policy if definition == "industry_top" else pd.NA
+    cue_pairs["industryCuePolicy"] = "unclean" if definition == "industry_top" else pd.NA
     cue_pairs["industryTopN"] = int(top_n) if top_n is not None else pd.NA
     cue_pairs = cue_pairs.rename(columns={"event_Trddt": "Trddt"})
     return events, cue_pairs
@@ -1245,10 +1242,9 @@ def write_definition_output(
     cue_pairs: pd.DataFrame,
     definition: str,
     top_n: int | None,
-    cue_policy: str = "unclean",
 ) -> dict:
     """保存单一口径的提示事件、合格公司对和审计摘要。"""
-    label = f"行业前{top_n}名_提示公司{'已清洗' if cue_policy == 'clean' else '未清洗'}" if definition == "industry_top" else definition
+    label = f"行业前{top_n}名_提示公司未清洗" if definition == "industry_top" else definition
     folder = stage_root(root) / "提示事件" / label
     folder.mkdir(parents=True, exist_ok=True)
     event_path = folder / "提示事件.csv"
@@ -1256,24 +1252,25 @@ def write_definition_output(
     summary_path = folder / "提示事件审计摘要.json"
     events.to_csv(event_path, index=False, encoding="utf-8-sig", date_format="%Y-%m-%d")
     cue_pairs.to_csv(pair_path, index=False, encoding="utf-8-sig", date_format="%Y-%m-%d")
+    if definition == "industry_top":
+        cue_label = TOP6_LABEL if top_n == TOP6_N else f"行业前{top_n}名"
+    else:
+        cue_label = {
+            "size90": "市值90分位",
+            "size95": "市值95分位",
+            "hs300": "沪深300",
+        }[definition]
+
     summary = {
         "stage": 2,
         "cue_definition": definition,
-        "cue_label": (
-            f"行业前{top_n}名"
-            if definition == "industry_top"
-            else {
-                "size90": "市值90分位",
-                "size95": "市值95分位",
-                "hs300": "沪深300",
-            }[definition]
-        ),
+        "cue_label": cue_label,
         "marketcap_quantile": {
             "size90": 0.90,
             "size95": 0.95,
         }.get(definition),
         "industry_top_n": top_n,
-        "industry_cue_cleaned": cue_policy == "clean" if definition == "industry_top" else None,
+        "industry_cue_cleaned": False if definition == "industry_top" else None,
         "grain": "StkcdRecall × date",
         "rows": int(len(events)),
         "eligible_pair_rows": int(len(cue_pairs)),
@@ -1299,15 +1296,17 @@ def build_one_definition(
     definition: str,
     top_n: int | None = None,
     industry_daily: pd.DataFrame | None = None,
-    cue_policy: str = "unclean",
 ) -> dict:
-    mm = prepare_definition_candidates(root, candidates, definition, top_n, industry_daily, cue_policy)
-    events, cue_pairs = add_cue_variables(mm, definition, top_n, cue_policy)
-    events, cue_pairs = add_definition_metadata(events, cue_pairs, definition, top_n, cue_policy)
-    return write_definition_output(root, events, cue_pairs, definition, top_n, cue_policy)
+    mm = prepare_definition_candidates(root, candidates, definition, top_n, industry_daily)
+    events, cue_pairs = add_cue_variables(mm, definition, top_n)
+    events, cue_pairs = add_definition_metadata(events, cue_pairs, definition, top_n)
+    return write_definition_output(root, events, cue_pairs, definition, top_n)
 
 
-def main() -> dict:
+def main(industry_top_n: int | None = None) -> dict:
+    if industry_top_n not in (None, TOP6_N):
+        raise ValueError("单口径运行目前只支持行业前6名。")
+
     root = find_root()
     candidates = read_candidates(root)
     # 所有口径共用同一份事件日行业和事件前三个交易日排名行。
@@ -1318,18 +1317,31 @@ def main() -> dict:
         parse_dates=["Trddt"],
     )
     industry_daily = load_industry_daily_for_candidates(root, candidates, calendar)
+    if industry_top_n is not None:
+        print(f"构造提示事件：{TOP6_LABEL}", flush=True)
+        result = build_one_definition(root, candidates, "industry_top", industry_top_n, industry_daily)
+        # 单口径结果已有独立摘要，保留批量运行索引。
+        return {"results": [result], "index_path": None}
+
     results = []
-    for definition, top_n, cue_policy in [
-        ("size90", None, "unclean"),
-        ("size95", None, "unclean"),
-        ("hs300", None, "unclean"),
-    ] + [("industry_top", number, policy) for number in TOP_NS for policy in INDUSTRY_CUE_POLICIES]:
-        print(f"构造提示事件：{definition}，行业名额：{top_n}，提示公司：{cue_policy}", flush=True)
-        results.append(build_one_definition(root, candidates, definition, top_n, industry_daily, cue_policy))
+    for definition, top_n in [
+        ("size90", None),
+        ("size95", None),
+        ("hs300", None),
+    ] + [("industry_top", number) for number in TOP_NS]:
+        print(f"构造提示事件：{definition}，行业名额：{top_n}", flush=True)
+        results.append(build_one_definition(root, candidates, definition, top_n, industry_daily))
     index_path = stage_root(root) / "提示事件" / "本次运行结果.json"
     save_summary(index_path, {"stage": 2, "results": results})
     return {"results": results, "index_path": index_path}
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="构造提示事件，默认批量运行现有七种口径。")
+    parser.add_argument(
+        "--industry-top-n",
+        type=int,
+        choices=(TOP6_N,),
+        help="只构造行业前6名_提示公司未清洗的提示事件。",
+    )
+    main(industry_top_n=parser.parse_args().industry_top_n)

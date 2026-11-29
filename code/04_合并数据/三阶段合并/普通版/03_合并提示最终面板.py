@@ -4,6 +4,7 @@
 各口径按同一顺序处理日度基础面板、自身公告和公司事件、新闻、提示事件、
 特征调整收益、干扰和盈余惊喜分组、缩尾、基准样本筛选及未来提示变量。
 参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
+指定 --industry-top-n 6 时，只合并行业前6名的面板。
 CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射至下一交易日。
 """
 
@@ -21,6 +22,7 @@ import pandas as pd
 START_YEAR = 2005
 END_YEAR = 2025
 REGRESSION_SAMPLE_SPEC = 5
+TOP6_N = 6
 CHUNK_SIZE = 250_000
 STAGE_ROOT_NAME = "三阶段合并"
 EVENT_ROOT_NAME = "提示事件"
@@ -42,7 +44,7 @@ RETURN_SETTINGS = {
 # 直接运行时，命令行参数覆盖顶部默认设置。
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="按选定被解释变量口径和筛样规格生成五种提示口径的最终面板。"
+        description="按选定的被解释变量口径、筛样规格和提示口径生成最终面板。"
     )
 
     parser.add_argument(
@@ -62,6 +64,13 @@ if __name__ == "__main__":
         choices=(5, 6),
         default=REGRESSION_SAMPLE_SPEC,
         help="合并阶段的回归样本筛选规格。",
+    )
+
+    parser.add_argument(
+        "--industry-top-n",
+        type=int,
+        choices=(TOP6_N,),
+        help="指定6时，只生成行业前6名（提示公司未清洗）的最终面板；省略时批量处理原有七种口径。",
     )
 
     cli_args = parser.parse_args()
@@ -1870,8 +1879,7 @@ def write_final_panel(
     )
 
     if definition == "industry_top":
-        policy_label = "已清洗" if event_info.get("industry_cue_cleaned") else "未清洗"
-        label = f"行业前{top_n}名_提示公司{policy_label}"
+        label = f"行业前{top_n}名_提示公司未清洗"
     else:
         label = definition
 
@@ -1938,7 +1946,6 @@ def finish_one_definition(
     event_path: Path,
     definition: str,
     top_n: int | None,
-    cue_policy: str | None = None,
 ) -> dict:
     # 先核对第二阶段摘要，再读取事件表和日度大表。
     event_summary_path = event_path.with_name("提示事件审计摘要.json")
@@ -1967,8 +1974,15 @@ def finish_one_definition(
     if event_info["industry_top_n"] != top_n:
         raise ValueError("事件摘要的行业名额与当前选择不一致。")
 
-    if definition == "industry_top" and event_info.get("industry_cue_cleaned") != (cue_policy == "clean"):
-        raise ValueError("事件摘要的提示公司清洗口径与当前选择不一致。")
+    if definition == "industry_top" and event_info.get("industry_cue_cleaned") is not False:
+        raise ValueError("行业排名口径需要提示公司未清洗的事件摘要。")
+
+    if (
+        definition == "industry_top"
+        and top_n == TOP6_N
+        and event_info["cue_label"] != event_path.parent.name
+    ):
+        raise ValueError("行业前6名的事件摘要需要使用带提示公司未清洗后缀的完整口径名称。")
 
     if Path(event_info["event_path"]).resolve() != event_path.resolve():
         raise ValueError("事件摘要对应的事件文件与当前选择不一致。")
@@ -1994,7 +2008,10 @@ def finish_one_definition(
     )
 
 
-def main() -> dict:
+def main(industry_top_n: int | None = None) -> dict:
+    if industry_top_n not in (None, TOP6_N):
+        raise ValueError("单口径运行目前只支持行业前6名。")
+
     root = find_root()
     paths = build_stage_paths(root)
     event_root = stage_root(root) / EVENT_ROOT_NAME
@@ -2005,23 +2022,23 @@ def main() -> dict:
             f"缺少所选基础调整收益：{paths['adjusted_return_path']}"
         )
 
-    # 同一种被解释变量口径，分别处理五种提示口径。
-    definitions = [
-        ("size90", None, event_root / "size90/提示事件.csv", None),
-        ("size95", None, event_root / "size95/提示事件.csv", None),
-        ("hs300", None, event_root / "hs300/提示事件.csv", None),
-        ("industry_top", 2, event_root / "行业前2名_提示公司未清洗/提示事件.csv", "unclean"),
-        ("industry_top", 2, event_root / "行业前2名_提示公司已清洗/提示事件.csv", "clean"),
-        ("industry_top", 4, event_root / "行业前4名_提示公司未清洗/提示事件.csv", "unclean"),
-        ("industry_top", 4, event_root / "行业前4名_提示公司已清洗/提示事件.csv", "clean"),
-        ("industry_top", 5, event_root / "行业前5名_提示公司未清洗/提示事件.csv", "unclean"),
-        ("industry_top", 5, event_root / "行业前5名_提示公司已清洗/提示事件.csv", "clean"),
-        ("industry_top", 10, event_root / "行业前10名_提示公司未清洗/提示事件.csv", "unclean"),
-        ("industry_top", 10, event_root / "行业前10名_提示公司已清洗/提示事件.csv", "clean"),
-    ]
+    # 单独处理新增口径，或按原有顺序批量处理七种口径。
+    if industry_top_n is None:
+        definitions = [
+            ("size90", None, event_root / "size90/提示事件.csv"),
+            ("size95", None, event_root / "size95/提示事件.csv"),
+            ("hs300", None, event_root / "hs300/提示事件.csv"),
+            ("industry_top", 2, event_root / "行业前2名_提示公司未清洗/提示事件.csv"),
+            ("industry_top", 4, event_root / "行业前4名_提示公司未清洗/提示事件.csv"),
+            ("industry_top", 5, event_root / "行业前5名_提示公司未清洗/提示事件.csv"),
+            ("industry_top", 10, event_root / "行业前10名_提示公司未清洗/提示事件.csv"),
+        ]
+    else:
+        event_path = event_root / f"行业前{industry_top_n}名_提示公司未清洗" / "提示事件.csv"
+        definitions = [("industry_top", industry_top_n, event_path)]
 
     # 开始计算前，检查各口径的事件表和摘要是否齐全。
-    for definition, top_n, event_path, cue_policy in definitions:
+    for definition, top_n, event_path in definitions:
         if not event_path.is_file():
             raise FileNotFoundError(
                 f"缺少第二阶段提示事件表：{event_path}"
@@ -2037,12 +2054,15 @@ def main() -> dict:
 
     results = [
         finish_one_definition(
-            root, paths, event_path, definition, top_n, cue_policy
+            root, paths, event_path, definition, top_n
         )
-        for definition, top_n, event_path, cue_policy in definitions
+        for definition, top_n, event_path in definitions
     ]
 
-    # 运行索引按被解释变量口径分别保存。
+    # 单口径用面板自带的摘要登记，批量运行索引按被解释变量口径分别保存。
+    if industry_top_n is not None:
+        return {"results": results, "index_path": None}
+
     index_path = (
         stage_root(root)
         / FINAL_ROOT_NAME
@@ -2066,4 +2086,4 @@ def main() -> dict:
 
 
 if __name__ == "__main__":
-    main()
+    main(industry_top_n=cli_args.industry_top_n)
