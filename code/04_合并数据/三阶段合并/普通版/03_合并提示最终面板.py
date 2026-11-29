@@ -4,7 +4,7 @@
 各口径按同一顺序处理日度基础面板、自身公告和公司事件、新闻、提示事件、
 特征调整收益、干扰和盈余惊喜分组、缩尾、基准样本筛选及未来提示变量。
 参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
-指定 --industry-top-n 6 时，只合并行业前6名的面板。
+用 --industry-top-n 指定6、7或8时，只合并所选行业排名口径的面板。
 CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射至下一交易日。
 """
 
@@ -22,7 +22,7 @@ import pandas as pd
 START_YEAR = 2005
 END_YEAR = 2025
 REGRESSION_SAMPLE_SPEC = 5
-TOP6_N = 6
+SINGLE_RUN_TOP_NS = (6, 7, 8)
 CHUNK_SIZE = 250_000
 STAGE_ROOT_NAME = "三阶段合并"
 EVENT_ROOT_NAME = "提示事件"
@@ -69,8 +69,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--industry-top-n",
         type=int,
-        choices=(TOP6_N,),
-        help="指定6时，只生成行业前6名（提示公司未清洗）的最终面板；省略时批量处理原有七种口径。",
+        choices=SINGLE_RUN_TOP_NS,
+        help="只生成指定行业排名口径（提示公司未清洗）的最终面板。省略时批量处理原有七种口径。",
     )
 
     cli_args = parser.parse_args()
@@ -1979,10 +1979,10 @@ def finish_one_definition(
 
     if (
         definition == "industry_top"
-        and top_n == TOP6_N
+        and top_n in SINGLE_RUN_TOP_NS
         and event_info["cue_label"] != event_path.parent.name
     ):
-        raise ValueError("行业前6名的事件摘要需要使用带提示公司未清洗后缀的完整口径名称。")
+        raise ValueError(f"事件摘要的口径名称应为「{event_path.parent.name}」。")
 
     if Path(event_info["event_path"]).resolve() != event_path.resolve():
         raise ValueError("事件摘要对应的事件文件与当前选择不一致。")
@@ -2009,8 +2009,8 @@ def finish_one_definition(
 
 
 def main(industry_top_n: int | None = None) -> dict:
-    if industry_top_n not in (None, TOP6_N):
-        raise ValueError("单口径运行目前只支持行业前6名。")
+    if industry_top_n is not None and industry_top_n not in SINGLE_RUN_TOP_NS:
+        raise ValueError(f"单口径运行的行业名额须为 {SINGLE_RUN_TOP_NS} 之一。")
 
     root = find_root()
     paths = build_stage_paths(root)

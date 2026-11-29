@@ -1,8 +1,8 @@
-"""第二阶段：构造提示事件，支持单独运行行业前6名。
+"""第二阶段：构造提示事件，支持单独运行行业排名口径。
 
 输入第一阶段的公司对明细，输出被提示公司×事件交易日的提示事件和合格公司对。
 默认批量处理市值90和95分位、沪深300、行业前2、4、5和10名。
-指定 --industry-top-n 6 时，只构造行业前6名的提示事件。
+使用 --industry-top-n 时，只构造指定名额的行业排名提示事件。
 所需计算实现均在本文件；仅导入标准库和数据处理库，不加载任何项目脚本。
 行业口径只读取正式日度资格面板，核对完成摘要后匹配资格、市值和事件日行业。
 内部主提示字段保留历史名称，实际口径由cueDefinition（提示口径）记录。
@@ -20,8 +20,7 @@ import pandas as pd
 
 
 TOP_NS = (2, 4, 5, 10)
-TOP6_N = 6
-TOP6_LABEL = f"行业前{TOP6_N}名_提示公司未清洗"
+SINGLE_RUN_TOP_NS = (6, 7, 8)
 SUE_DENOMINATOR_MODE = "nonmissing_sue"
 TOP_MOVER_MODE = "any"
 START_YEAR = 2005
@@ -1126,7 +1125,9 @@ def prepare_definition_candidates(
         )
         if industry_daily is None:
             industry_daily = load_industry_daily_for_candidates(root, candidates, calendar)
-        audit_label = TOP6_LABEL if top_n == TOP6_N else f"行业前{top_n}名"
+        audit_label = f"行业前{top_n}名"
+        if top_n in SINGLE_RUN_TOP_NS:
+            audit_label += "_提示公司未清洗"
         audit_dir = stage_root(root) / "提示事件" / audit_label / "核对清单"
         # 行业分支的排名市值与权重统一来自含金融公司的排名源。
         # 先移除第一阶段的同名市值列，避免合并后出现重名后缀。
@@ -1253,7 +1254,7 @@ def write_definition_output(
     events.to_csv(event_path, index=False, encoding="utf-8-sig", date_format="%Y-%m-%d")
     cue_pairs.to_csv(pair_path, index=False, encoding="utf-8-sig", date_format="%Y-%m-%d")
     if definition == "industry_top":
-        cue_label = TOP6_LABEL if top_n == TOP6_N else f"行业前{top_n}名"
+        cue_label = label if top_n in SINGLE_RUN_TOP_NS else f"行业前{top_n}名"
     else:
         cue_label = {
             "size90": "市值90分位",
@@ -1304,8 +1305,8 @@ def build_one_definition(
 
 
 def main(industry_top_n: int | None = None) -> dict:
-    if industry_top_n not in (None, TOP6_N):
-        raise ValueError("单口径运行目前只支持行业前6名。")
+    if industry_top_n is not None and industry_top_n not in SINGLE_RUN_TOP_NS:
+        raise ValueError(f"单口径运行的行业名额可选：{SINGLE_RUN_TOP_NS}。")
 
     root = find_root()
     candidates = read_candidates(root)
@@ -1318,7 +1319,7 @@ def main(industry_top_n: int | None = None) -> dict:
     )
     industry_daily = load_industry_daily_for_candidates(root, candidates, calendar)
     if industry_top_n is not None:
-        print(f"构造提示事件：{TOP6_LABEL}", flush=True)
+        print(f"构造提示事件：行业前{industry_top_n}名_提示公司未清洗", flush=True)
         result = build_one_definition(root, candidates, "industry_top", industry_top_n, industry_daily)
         # 单口径结果已有独立摘要，保留批量运行索引。
         return {"results": [result], "index_path": None}
@@ -1341,7 +1342,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--industry-top-n",
         type=int,
-        choices=(TOP6_N,),
-        help="只构造行业前6名_提示公司未清洗的提示事件。",
+        choices=SINGLE_RUN_TOP_NS,
+        help="只构造指定行业排名口径（提示公司未清洗）的提示事件。",
     )
     main(industry_top_n=parser.parse_args().industry_top_n)

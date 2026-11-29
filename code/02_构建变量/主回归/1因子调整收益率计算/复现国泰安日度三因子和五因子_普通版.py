@@ -54,17 +54,17 @@ def factor_return_columns(model):
 
 
 def load_industry(input_dir):
-    industry = pd.read_csv(
+    industry = pd.read_csv( # 读取并重命名四个变量
         input_path(input_dir, 'STK_INDUSTRYCLASS.csv'),
         usecols=['Symbol', 'IndustryClassificationID', 'ImplementDate', 'IndustryCode'],
         dtype=str,
     ).rename(columns={
         'Symbol': 'Stkcd', 'IndustryClassificationID': 'standard', 'ImplementDate': 'date',
     })
-    industry['date'] = pd.to_datetime(industry['date'], errors='coerce')
+    industry['date'] = pd.to_datetime(industry['date'], errors='coerce')# 将行业分类生效日期转换为日期类型
     industry = industry.dropna(subset=['Stkcd', 'date', 'IndustryCode']).copy()
     industry['Stkcd'] = industry['Stkcd'].astype('int32')
-    industry['finance'] = industry['IndustryCode'].str[0].eq(
+    industry['finance'] = industry['IndustryCode'].str[0].eq(# 识别金融行业
         industry['standard'].map({'P0201': 'I', 'P0207': 'J', 'P0221': 'J'})
     )
     return {
@@ -79,11 +79,11 @@ def load_financials(input_dir):
         'A003000000': 'equity', 'A002208000': 'tax_liability',
         'A001222000': 'tax_asset', 'A003112101': 'preferred_stock',
         'A001000000': 'assets',
-    }
+    }# 资产负债表项目
     income_items = {
         'B001101000': 'revenue', 'B001201000': 'cost',
         'B001209000': 'selling_expense', 'B001210000': 'admin_expense',
-    }
+    }# 利润表项目
     keys = ['Stkcd', 'year']
     tables = []
     for filename, columns, filter_col, filter_value in (
@@ -95,56 +95,56 @@ def load_financials(input_dir):
             input_path(input_dir, filename),
             usecols=['Stkcd', 'Accper', filter_col, *columns],
             dtype={'Stkcd': 'int32', 'Accper': str},
-        )
-        keep = table['Accper'].str.fullmatch(r'\d{4}-12-31', na=False) & table[filter_col].eq(filter_value)
+        )# 读取
+        keep = table['Accper'].str.fullmatch(r'\d{4}-12-31', na=False) & table[filter_col].eq(filter_value)# 筛选出年末合并报表
         table = table.loc[keep].copy()
-        table['year'] = table['Accper'].str[:4].astype(int)
-        tables.append(table.rename(columns=columns)[[*keys, *columns.values()]])
+        table['year'] = table['Accper'].str[:4].astype(int)# 提取会计年度
+        tables.append(table.rename(columns=columns)[[*keys, *columns.values()]])# 变量重命名并选择需要保留的列
 
-    balance, income, reports = tables
-    income['has_income_statement'] = True
+    balance, income, reports = tables # 给三张表命名
+    income['has_income_statement'] = True # 标记利润表是否存在
     reports['announced'] = pd.to_datetime(reports['announced'], format='%Y-%m-%d', errors='coerce')
-    previous = balance[[*keys, 'assets']].rename(columns={'assets': 'previous_assets'}).copy()
+    previous = balance[[*keys, 'assets']].rename(columns={'assets': 'previous_assets'}).copy() # * 是 Python 中的解包运算符（Unpacking Operator），作用是将列表中的元素逐个展开
     previous['year'] += 1
-    data = balance.merge(previous, on=keys, how='left', validate='one_to_one')
-    data = data.merge(income, on=keys, how='left', validate='one_to_one')
+    data = balance.merge(previous, on=keys, how='left', validate='one_to_one') # 资产负债表合并上一年度总资产
+    data = data.merge(income, on=keys, how='left', validate='one_to_one')# 资产负债表合并利润表
     data = data.merge(reports, on=keys, how='left', validate='one_to_one')
     data['book'] = (
         data['equity'] + data['tax_liability'].fillna(0)
         - data['tax_asset'].fillna(0) - data['preferred_stock'].fillna(0)
-    )
+    )# 构建账面权益 BE = 所有者权益+递延所得税负债-递延所得税资产-优先股
     # 经验复现口径不另扣利息。营收和成本必须有值，两项费用缺失按零处理。
     data['operating_profit'] = (
         data['revenue'] - data['cost']
         - data['selling_expense'].fillna(0) - data['admin_expense'].fillna(0)
-    )
+    )# 构建营业利润 = 营业收入-营业成本-销售费用-管理费用
     data['blank_financial_profit'] = (
         data['has_income_statement'].eq(True)
         & data[list(income_items.values())].isna().all(axis=1)
         & data['book'].gt(0)
-    )
+    )# 识别利润科目全部缺失的样本：该公司存在利润表记录、但利润表中所有利润科目均缺失，且账面权益大于零
     data['inv'] = (
         data['assets'].where(data['assets'].gt(0))
         .div(data['previous_assets'].where(data['previous_assets'].gt(0))) - 1
-    )
-    return data[['Stkcd', 'year', 'announced', 'book', 'operating_profit', 'blank_financial_profit', 'inv']]
+    )# 构建投资增长率 inv = 当年总资产/上一年总资产-1，这里要求当年资产和上一年资产均为正，才计算投资增长率。
+    return data[['Stkcd', 'year', 'announced', 'book', 'operating_profit', 'blank_financial_profit', 'inv']]# 返回处理好的财务数据
 
 
 def load_share_structure(input_dir):
-    paths = sorted((input_dir / '专题研究系列-事件研究').glob('*/ER_Structure.csv'))
+    paths = sorted((input_dir / '专题研究系列-事件研究').glob('*/ER_Structure.csv'))# 寻找股本结构数据文件
     if len(paths) != 1:
         raise ValueError(f'股本变动事件表应有一份，实际找到 {len(paths)} 份')
-    shares = pd.read_csv(
+    shares = pd.read_csv(# 读取股本结构数据，读取六个变量，并完成列名重命名。
         paths[0],
         usecols=['Symbol', 'ChangeDate', 'DeclareDate', 'TradableSharesB',
                  'TradableSharesH', 'TradeSharesTotal'],
         dtype={'Symbol': 'int32'},
     ).rename(columns={'Symbol': 'Stkcd', 'ChangeDate': 'date'})
-    for col in ('date', 'DeclareDate'):
+    for col in ('date', 'DeclareDate'):# 转换日期格式
         shares[col] = pd.to_datetime(shares[col], format='%Y-%m-%d', errors='coerce')
-    shares['has_b_shares'] = shares['TradableSharesB'].gt(0)
-    shares['cross_listed'] = shares['has_b_shares'] | shares['TradableSharesH'].gt(0)
-    return shares.dropna(subset=['date']).sort_values('date', kind='stable')
+    shares['has_b_shares'] = shares['TradableSharesB'].gt(0) # 判断是否存在 B 股
+    shares['cross_listed'] = shares['has_b_shares'] | shares['TradableSharesH'].gt(0) # 判断是否跨市场上市，只要存在 B 股或者 H 股，就将 cross_listed 标记为 True
+    return shares.dropna(subset=['date']).sort_values('date', kind='stable') # 删除日期缺失值并排序
 
 
 def mark_financials(rows, industry):
@@ -166,47 +166,47 @@ def read_daily_years(input_dir, end_year, trading_days, shares, companies):
     directory = input_dir / '个股日度收益率（升级测试）1995-01-01至2026'
     columns = ['Stkcd', 'Trddt', 'Markettype', 'Filling', 'Dretwd', 'Clsprc', *CAP_COLUMNS]
     types = {'Stkcd': 'int32', 'Markettype': 'int16', 'Filling': 'int8'}
-    flags = shares[['Stkcd', 'date', 'has_b_shares', 'cross_listed']]
-    for folder in sorted(directory.iterdir()):
-        years = re.findall(r'\d{4}', folder.name)
-        if not years or int(years[0]) > end_year or int(years[-1]) < 1998:
-            continue
-        chunks = []
-        for file in sorted(folder.glob('TRDNEW_Dalyr*.csv')):
-            for chunk in pd.read_csv(file, usecols=columns, dtype=types, chunksize=400_000):
-                year = chunk['Trddt'].str[:4].astype('int16')
+    flags = shares[['Stkcd', 'date', 'has_b_shares', 'cross_listed']]# 提取股本结构标记
+    for folder in sorted(directory.iterdir()):# 遍历目录下的直接子项、将这些路径排序，每次取出一个路径进行处理
+        years = re.findall(r'\d{4}', folder.name)# 提取文件夹中的年份
+        if not years or int(years[0]) > end_year or int(years[-1]) < 1998:# 如果文件夹名中没有年份，或者文件夹中的年份范围不在 1998 到 end_year 之间，则跳过该文件夹
+            continue# 判断是否跳过当前文件夹
+        chunks = []# 创建空列表，用于存储当前文件夹中经过筛选的各个数据块
+        for file in sorted(folder.glob('TRDNEW_Dalyr*.csv')):# 遍历 CSV 文件
+            for chunk in pd.read_csv(file, usecols=columns, dtype=types, chunksize=400_000):# 分块读取数据
+                year = chunk['Trddt'].str[:4].astype('int16') # 提取年份
                 keep = year.between(1998, end_year) & chunk['Markettype'].isin(MARKETS)
-                if keep.any():
-                    chunks.append(chunk.loc[keep].assign(year=year[keep]))
+                if keep.any():# 判断是否存在符合条件的数据
+                    chunks.append(chunk.loc[keep].assign(year=year[keep]))# 将筛选后的数据添加到列表
         if not chunks:
             continue
-        data = pd.concat(chunks, ignore_index=True)
+        data = pd.concat(chunks, ignore_index=True)# 纵向拼接
         del chunks
         for year, part in data.groupby('year', sort=True):
             daily_quotes = part.rename(columns={'Trddt': 'date'}).drop(columns='year')
             daily_quotes['date'] = pd.to_datetime(daily_quotes['date'], format='%Y-%m-%d')
-            daily_quotes = daily_quotes.loc[daily_quotes['date'].isin(trading_days)]
+            daily_quotes = daily_quotes.loc[daily_quotes['date'].isin(trading_days)]# 保留正式交易日的数据
             daily_quotes = daily_quotes.sort_values('date').reset_index(drop=True)
             if daily_quotes.duplicated(['Stkcd', 'date']).any():
                 raise ValueError(f'{year} 年个股行情存在重复的股票和交易日')
-            daily_quotes = pd.merge_asof(daily_quotes, flags, on='date', by='Stkcd')
+            daily_quotes = pd.merge_asof(daily_quotes, flags, on='date', by='Stkcd')# 匹配股本结构变动数据
             # 有 B 股时用分别计价的总市值，缺失时用原总市值。
             daily_quotes['daily_total_cap'] = daily_quotes['Dsmvtl3'].where(
                 daily_quotes['has_b_shares'].eq(True), daily_quotes['Dsmvtl2']
-            )
+            )# 构建日度总市值
             daily_quotes['daily_total_cap'] = daily_quotes['daily_total_cap'].fillna(daily_quotes['Dsmvtl2'])
-            daily_quotes['daily_float_cap'] = daily_quotes['Dsmvosd'] + (
+            daily_quotes['daily_float_cap'] = daily_quotes['Dsmvosd'] + (# 构建日度流通市值
                 daily_quotes['daily_total_cap'] - daily_quotes['Dsmvtll']
-            ).clip(lower=0)
-            issue_price = daily_quotes['Stkcd'].map(companies['Ipoprc'])
-            listed_today = daily_quotes['date'].eq(
-                daily_quotes['Stkcd'].map(companies['Listdt'])
+            ).clip(lower=0)# 即在原始流通市值的基础上，补充调整后总市值与旧口径总市值之间的正向差额。
+            issue_price = daily_quotes['Stkcd'].map(companies['Ipoprc'])# 匹配股票发行价格，.map() 会拿第一个 Series 的数值，去寻找第二个 Series 的索引。
+            listed_today = daily_quotes['date'].eq( # 判断是否为上市首日
+                daily_quotes['Stkcd'].map(companies['Listdt']) 
             ) & issue_price.gt(0)
             daily_quotes['offer_return'] = daily_quotes['Dretwd'].where(
                 ~listed_today, daily_quotes['Clsprc'].div(issue_price) - 1
-            )
+            )# 分情况计算收益率
             daily_quotes = daily_quotes.drop(columns=[*CAP_COLUMNS, 'has_b_shares'])
-            yield int(year), daily_quotes
+            yield int(year), daily_quotes # yield：返回当前一批结果，暂时暂停函数，之后还可以从暂停的位置继续执行，返回的是一个包含两个元素的元组；
 
 
 def last_actual_trades(previous, daily_quotes, cutoff):
@@ -415,21 +415,24 @@ def calculate_factors(input_dir, rate_file, start, end):
     """一次读入原始行情，逐年计算日度三因子和五因子。"""
     input_dir = Path(input_dir)
     calendar = pd.read_csv(input_path(input_dir, 'CER_Cale.csv'), parse_dates=['Clddt'])
+    # 读取日历文件
     trading_dates = calendar.loc[calendar['Markettype'].eq(1) & calendar['Statse'].eq('O'), 'Clddt']
+    # 只保留上证交易所开市日，去重并按时间排序。
     trading_dates = trading_dates.drop_duplicates().sort_values()
     # 以交易日序号之差识别相邻交易日。
     trading_day_numbers = pd.Series(
         np.arange(len(trading_dates)), index=pd.DatetimeIndex(trading_dates)
     )
+    # 取每月月末交易日，供六月和十二月分组使用。
     month_ends = trading_dates.groupby([trading_dates.dt.year, trading_dates.dt.month]).max()
     requested_trading_dates = trading_dates.loc[trading_dates.between(start, end)]
     if requested_trading_dates.empty:
         raise ValueError('所选区间没有交易日')
-    rate = pd.read_csv(rate_file, parse_dates=['ChangeDate']).sort_values('ChangeDate')
-    rate = rate.loc[rate['ChangeDate'].le('2015-10-24'), ['ChangeDate', 'LumpFixed3Month']]
+    rate = pd.read_csv(rate_file, parse_dates=['ChangeDate']).sort_values('ChangeDate')# 读取利率文件
+    rate = rate.loc[rate['ChangeDate'].le('2015-10-24'), ['ChangeDate', 'LumpFixed3Month']]# 保留截止2015年10月24日的三个月定存基准利率
     rate = pd.merge_asof(
         requested_trading_dates.to_frame('date'), rate, left_on='date', right_on='ChangeDate'
-    ).set_index('date')
+    ).set_index('date')# 将利率文件转换为日度数据
     risk_free_rates = np.expm1(np.log1p(rate['LumpFixed3Month'] / 100) / 365).rename('rf')
     if risk_free_rates.isna().any():
         raise ValueError('部分交易日缺少三个月定存基准利率')
@@ -437,32 +440,32 @@ def calculate_factors(input_dir, rate_file, start, end):
     financials = load_financials(input_dir)
     shares = load_share_structure(input_dir)
     industry = load_industry(input_dir)
-    companies = pd.read_csv(
+    companies = pd.read_csv( # 读取公司文件
         input_path(input_dir, 'TRD_Co.csv'), usecols=['Stkcd', 'Listdt', 'Ipoprc'],
         dtype={'Stkcd': 'int32'}, parse_dates=['Listdt'],
     ).drop_duplicates('Stkcd').set_index('Stkcd')
 
-    yearly_factors = {3: [], 5: []}
-    prior_labels = None
-    last_december_trades = previous_december = None
-    covered_trade_dates = pd.DatetimeIndex([])
+    yearly_factors = {3: [], 5: []} # 准备存放因子计算结果，后续每计算完一年的因子收益率，就向对应的列表中添加一张 DataFrame
+    prior_labels = None # 用于存储上一年度六月形成的投资组合分组标签
+    last_december_trades = previous_december = None # 截至上一年十二月末的最近实际交易记录和上一年十二月末的股票行情数据
+    covered_trade_dates = pd.DatetimeIndex([])# 创建一个空的日期索引，用于记录后续已经覆盖的交易日，最终检查因子计算是否遗漏交易日
     for quote_year, daily_quotes in read_daily_years(
         input_dir, end.year, trading_day_numbers.index, shares, companies
     ):
-        december_end = month_ends.get((quote_year, 12), pd.NaT)
+        december_end = month_ends.get((quote_year, 12), pd.NaT) # 获取当年12月最后一个交易日
         december_quotes = daily_quotes.loc[daily_quotes['date'].eq(december_end)]
-        year_risk_free = risk_free_rates.loc[risk_free_rates.index.year == quote_year]
-        # 起始年前一年的六月分组供首年上半年使用。
+        year_risk_free = risk_free_rates.loc[risk_free_rates.index.year == quote_year]# 获取当年的无风险收益率
+        # 起始年前一年的六月分组供首年上半年使用。已经获取上一年末的股票行情
         if quote_year >= start.year - 1 and previous_december is not None:
-            june_end = month_ends.get((quote_year, 6), pd.NaT)
+            june_end = month_ends.get((quote_year, 6), pd.NaT)# 获取当年6月最后一个交易日
             need_formation = quote_year < end.year or end.month >= 7
             current_labels = None
-            if need_formation:
+            if need_formation:# 它是一个布尔变量，用于判断：当前年份是否需要在6月末重新进行股票分组。
                 june_quotes = daily_quotes.loc[daily_quotes['date'].eq(june_end)]
                 if june_quotes.empty:
                     raise ValueError(f'{quote_year} 年组合缺少六月末行情')
-                annual_reports = financials.loc[financials['year'].eq(quote_year - 1)]
-                current_labels = form_portfolios(
+                annual_reports = financials.loc[financials['year'].eq(quote_year - 1)]# 提取上一年度的财务数据
+                current_labels = form_portfolios( # 调用投资组合形成函数
                     june_quotes, previous_december, annual_reports, shares, industry,
                     trading_day_numbers, june_end, month_ends.at[(quote_year - 1, 12)],
                     last_december_trades,
