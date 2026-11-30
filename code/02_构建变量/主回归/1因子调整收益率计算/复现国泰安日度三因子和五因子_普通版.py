@@ -158,7 +158,7 @@ def mark_financials(rows, industry):
             matches.append(matched.set_index('row')['finance'])
     if not matches:
         return pd.Series(False, index=rows.index)
-    return pd.concat(matches).reindex(rows.index).eq(True)
+    return pd.concat(matches).reindex(rows.index).eq(True) # 拼接各行业标准的匹配结果，恢复原始索引顺序，并生成金融股布尔标签
 
 
 def read_daily_years(input_dir, end_year, trading_days, shares, companies):
@@ -222,25 +222,25 @@ def form_portfolios(
     trading_day_numbers, june_end, december_end, latest_december_trades,
 ):
     """六月规模组和十二月特征组分别划分，再按证券代码取交集。"""
-    june_members = june_quotes.loc[june_quotes['daily_float_cap'].gt(0)].set_index('Stkcd').copy()
+    june_members = june_quotes.loc[june_quotes['daily_float_cap'].gt(0)].set_index('Stkcd').copy() # 构建6月规模分组样本
     december_features = december_quotes.set_index('Stkcd').copy()
-    june_members['float_cap'] = june_members['daily_float_cap']
+    june_members['float_cap'] = june_members['daily_float_cap']# 准备组合权重
     june_members['total_cap'] = june_members['daily_total_cap']
 
-    december_features['value_cap3'] = december_features['daily_float_cap']
+    december_features['value_cap3'] = december_features['daily_float_cap']# 构建账面市值比分母
     # 五因子对有年末股本明细的跨市场上市公司使用流通股数乘年末收盘价。
-    year_end = pd.Timestamp(june_end.year - 1, 12, 31)
-    year_end_shares = shares.loc[
+    year_end = pd.Timestamp(june_end.year - 1, 12, 31) #构建上一年度的自然年末
+    year_end_shares = shares.loc[# 提取年末股本结构
         shares['date'].eq(year_end) & shares['DeclareDate'].le(june_end)
-    ].set_index('Stkcd').reindex(december_features.index)
-    cross_listed = december_features['cross_listed'].eq(True) | year_end_shares['cross_listed'].eq(True)
-    shares_count = year_end_shares['TradeSharesTotal']
-    exact = shares_count.where(cross_listed & shares_count.gt(0)) * december_features['Clsprc'] / 1000
+    ].set_index('Stkcd').reindex(december_features.index)# 利用两张表的股票代码索引进行对齐
+    cross_listed = december_features['cross_listed'].eq(True) | year_end_shares['cross_listed'].eq(True)# 识别跨市场上市公司
+    shares_count = year_end_shares['TradeSharesTotal'] # 提取流通股数
+    exact = shares_count.where(cross_listed & shares_count.gt(0)) * december_features['Clsprc'] / 1000 # 重新计算跨市场上市股票的流通市值
     december_features['value_cap5'] = exact.fillna(december_features['daily_float_cap'])
 
     # 年末停牌填充且有有效的最近成交市值时，三因子和五因子均替换。
-    actual = latest_december_trades.reindex(december_features.index)
-    gap = trading_day_numbers.at[december_end] - actual['date'].map(trading_day_numbers)
+    actual = latest_december_trades.reindex(december_features.index) #匹配最近一次实际交易记录
+    gap = trading_day_numbers.at[december_end] - actual['date'].map(trading_day_numbers) #计算交易日间隔
     use_actual = december_features['Filling'].eq(1) & gap.ge(0) & actual['daily_float_cap'].notna()
     for col in ('value_cap3', 'value_cap5'):
         december_features[col] = december_features[col].mask(use_actual, actual['daily_float_cap'])
@@ -249,17 +249,17 @@ def form_portfolios(
     december_main = december_features['Markettype'].isin(MAIN_BOARD)
     if june_end < SME_MERGER:
         # 两套断点都按六月换组时的板块状态选主板。中小板股票仍能入组。
-        june_main &= ~june_members.index.to_series().between(2000, 3999)
+        june_main &= ~june_members.index.to_series().between(2000, 3999)# .between(2000, 3999)用于识别原中小板代码范围的规则，&=更新主板标记
         december_main &= ~december_features.index.to_series().between(2000, 3999)
-    median = june_members.loc[june_main, 'float_cap'].median()
+    median = june_members.loc[june_main, 'float_cap'].median() # 计算规模分组断点
     if pd.isna(median):
         raise ValueError(f'{june_end.date()} 没有可用于规模断点的主板市值')
     june_members['size_group'] = np.where(june_members['float_cap'].ge(median), 'B', 'S')
 
     # 六月断点是交易日，非交易日公告映射到下一交易日后，此处的筛选结果相同。
-    available_reports = annual_reports.loc[annual_reports['announced'].le(june_end)].copy()
-    is_financial = mark_financials(available_reports.assign(date=december_end), industry)
-    before_change = june_end.year < PROFIT_CHANGE.year
+    available_reports = annual_reports.loc[annual_reports['announced'].le(june_end)].copy() #筛选组合形成时可获得的年报
+    is_financial = mark_financials(available_reports.assign(date=december_end), industry) # 临时增加一列 date，assign() 返回一张新的 DataFrame，并不会直接修改原来的 available_reports
+    before_change = june_end.year < PROFIT_CHANGE.year # 构建盈利能力指标 OP
     book = available_reports['book']
     profit_equity = book.where(book.ne(0) if before_change else book.gt(0))
     profitability = available_reports['operating_profit'].div(profit_equity)
@@ -278,17 +278,17 @@ def form_portfolios(
             december_features[cap].where(december_features[cap].gt(0)) * 1000
         )
     # 保留排序数值，分组标签写入独立的列。
-    feature_columns = ('bm3', 'bm5', 'op', 'inv')
+    feature_columns = ('bm3', 'bm5', 'op', 'inv') # 定义需要进行特征排序分组的变量名称
     feature_group_columns = [f'{name}_group' for name in feature_columns]
     for feature_name in feature_columns:
         group_column = f'{feature_name}_group'
         values = december_features[feature_name]
         low, high = values.loc[december_main].quantile([0.30, 0.70])
-        december_features[group_column] = pd.Series(
+        december_features[group_column] = pd.Series( # 正式赋予分组标签
             np.select([values.ge(high), values.lt(low), values.notna() & pd.notna(low)],
                       ['H', 'L', 'M'], default=''), index=values.index,
         ).replace('', np.nan)
-    return june_members[['size_group', *WEIGHTS.values()]].join(
+    return june_members[['size_group', *WEIGHTS.values()]].join( # 合并规模分组和特征分组
         december_features[feature_group_columns], how='inner'
     ).reset_index()
 
@@ -326,19 +326,19 @@ def weighted_mean_by_group(
         )
         .reset_index()
     )
-    out[value_name] = out["sum_weighted_ret"] / out["sum_weight"]
+    out[value_name] = out["sum_weighted_ret"] / out["sum_weight"] # 计算市场收益率
     return out.loc[:, list(group_cols) + [value_name, "n_stocks", "sum_weight"]]
 
 
 def make_ff_2x3_factors(group_returns: pd.DataFrame, feature_name: str) -> pd.DataFrame:
     """由六组收益计算规模收益差和特征收益差。"""
-    wide_returns = group_returns.pivot_table(
+    wide_returns = group_returns.pivot_table( # 将长表转换为宽表
         index='date',
         columns=['size_group', f'{feature_name}_group'],
         values='portfolio_return',
         aggfunc='first',
     )
-
+    # 保证六个组合都存在
     required_groups = (('S', 'L'), ('S', 'M'), ('S', 'H'), ('B', 'L'), ('B', 'M'), ('B', 'H'))
     for group_key in required_groups:
         if group_key not in wide_returns.columns:
@@ -359,56 +359,56 @@ def make_ff_2x3_factors(group_returns: pd.DataFrame, feature_name: str) -> pd.Da
 
 def market_returns(daily_quotes, previous_december_quotes, trading_day_numbers, risk_free_rates):
     cols = ['Stkcd', 'date', 'Filling', 'offer_return', 'daily_float_cap', 'daily_total_cap']
-    sample = pd.concat(
+    sample = pd.concat(# 拼接上年年末的行情，拼接1999年末行情，主要是为了解决2000年第一个交易日缺少上一交易日市值的问题。
         [previous_december_quotes[cols], daily_quotes[cols]], ignore_index=True
     ).sort_values(['Stkcd', 'date'])
     stock = sample['Stkcd']
     number = sample['date'].map(trading_day_numbers)
-    adjacent = stock.eq(stock.shift()) & number.diff().eq(1)
+    adjacent = stock.eq(stock.shift()) & number.diff().eq(1) # 判断相邻交易日
     for source, target in (('daily_float_cap', 'lag_float'), ('daily_total_cap', 'lag_total')):
         weight = sample[source]
         # 上一开市日的市值可来自停牌填充。新上市等无前日记录时用当日市值。
         sample[target] = weight.shift().where(adjacent, weight)
-    sample = sample.loc[sample['Filling'].eq(0) & sample['date'].isin(risk_free_rates.index)]
+    sample = sample.loc[sample['Filling'].eq(0) & sample['date'].isin(risk_free_rates.index)]# 筛选参与市场收益率计算的样本：排除停牌、仅保留需要计算因子的交易日期（只是借用无风险收益率序列的日期索引来筛选行情）
     result = risk_free_rates.to_frame()
-    for i, weight in ((1, 'lag_float'), (2, 'lag_total')):
+    for i, weight in ((1, 'lag_float'), (2, 'lag_total')): # 计算市场风险溢价
         name = f'Market{i}'
-        value = weighted_mean_by_group(sample, ['date'], 'offer_return', weight, name).set_index('date')[name]
+        value = weighted_mean_by_group(sample, ['date'], 'offer_return', weight, name).set_index('date')[name]# 计算每日市场加权收益率
         result[name] = value
-        result[f'RiskPremium{i}'] = result[name] - result['rf']
+        result[f'RiskPremium{i}'] = result[name] - result['rf']# 计算市场风险溢价
     return result
 
 
 def portfolio_returns(daily_quotes, formation_labels):
     """按固定六月权重计算六组日收益，再计算组合间收益差。"""
-    valid_quotes = daily_quotes['Filling'].eq(0) & daily_quotes['Dretwd'].notna()
-    labeled_quotes = daily_quotes.loc[valid_quotes].merge(
+    valid_quotes = daily_quotes['Filling'].eq(0) & daily_quotes['Dretwd'].notna() # 筛选有效日行情：排除填充和考虑现金红利再投资的日收益率的情况
+    labeled_quotes = daily_quotes.loc[valid_quotes].merge(# 将日行情与组合标签匹配
         formation_labels, on='Stkcd', how='inner', validate='many_to_one',
     )
-    exclude_profitability = (
+    exclude_profitability = ( # 处理金融行业股票
         labeled_quotes['date'].lt(PROFIT_CHANGE) & labeled_quotes['financial']
     )
     labeled_quotes.loc[exclude_profitability, 'op_group'] = np.nan
-    model_parts = {3: [], 5: []}
+    model_parts = {3: [], 5: []} # 构建因子特征
     for weight_method, weight_column in WEIGHTS.items():
         spread_parts = []
         for feature_name in ('bm3', 'bm5', 'op', 'inv'):
-            group_column = f'{feature_name}_group'
+            group_column = f'{feature_name}_group'# 筛选当前特征的有效样本
             feature_quotes = labeled_quotes.loc[labeled_quotes[group_column].notna()]
             group_returns = weighted_mean_by_group(
                 feature_quotes, ['date', 'size_group', group_column],
                 'offer_return', weight_column, 'portfolio_return',
-            )
+            )# 计算六组每日收益率
             spread_parts.append(make_ff_2x3_factors(group_returns, feature_name))
-        feature_spreads = pd.concat(spread_parts, axis=1)
-        three_factors = pd.DataFrame({'SMB': feature_spreads['size_bm3'], 'HML': feature_spreads['bm3']})
+        feature_spreads = pd.concat(spread_parts, axis=1) # 横向拼接四张表
+        three_factors = pd.DataFrame({'SMB': feature_spreads['size_bm3'], 'HML': feature_spreads['bm3']}) # 正式构建三因子与五因子
         five_factors = pd.DataFrame({
             'SMB': feature_spreads[['size_bm5', 'size_op', 'size_inv']].mean(axis=1, skipna=False),
             'HML': feature_spreads['bm5'], 'RMW': feature_spreads['op'], 'CMA': -feature_spreads['inv'],
         })
         model_parts[3].append(three_factors.add_suffix(str(weight_method)))
         model_parts[5].append(five_factors.add_suffix(str(weight_method)))
-    return {model: pd.concat(parts, axis=1) for model, parts in model_parts.items()}
+    return {model: pd.concat(parts, axis=1) for model, parts in model_parts.items()} # 合并两种加权结果
 
 
 def calculate_factors(input_dir, rate_file, start, end):
@@ -474,8 +474,8 @@ def calculate_factors(input_dir, rate_file, start, end):
             # 当年上半年沿用上一轮标签，下半年使用当年六月标签。
             if not year_risk_free.empty:
                 print(f'计算 {quote_year} 年日度因子', flush=True)
-                selected_quotes = daily_quotes.loc[daily_quotes['date'].isin(year_risk_free.index)].copy()
-                has_trade = selected_quotes['Filling'].eq(0) & selected_quotes['Dretwd'].notna()
+                selected_quotes = daily_quotes.loc[daily_quotes['date'].isin(year_risk_free.index)].copy() # 提取需要计算因子的日行情
+                has_trade = selected_quotes['Filling'].eq(0) & selected_quotes['Dretwd'].notna() # 只有当filling为0且Dretwd不为空时，才认为该股票在该交易日有实际交易，才会参与到因子收益率的计算中。
                 covered_trade_dates = covered_trade_dates.union(
                     pd.DatetimeIndex(selected_quotes.loc[has_trade, 'date'].unique())
                 )
@@ -485,38 +485,38 @@ def calculate_factors(input_dir, rate_file, start, end):
                     ],
                     industry,
                 ).reindex(selected_quotes.index).eq(True)
-                year_market = market_returns(
+                year_market = market_returns( # 市场风险溢价因子
                     daily_quotes, previous_december, trading_day_numbers, year_risk_free
                 )
-                year_portfolios = {3: [], 5: []}
-                for second_half, formation_labels in ((False, prior_labels), (True, current_labels)):
-                    part = selected_quotes.loc[selected_quotes['date'].dt.month.ge(7).eq(second_half)]
+                year_portfolios = {3: [], 5: []}# 初始化结果容器
+                for second_half, formation_labels in ((False, prior_labels), (True, current_labels)):# 分别计算上半年和下半年的组合收益率
+                    part = selected_quotes.loc[selected_quotes['date'].dt.month.ge(7).eq(second_half)]# 提取对应半年的日行情
                     if not part.empty:
                         if formation_labels is None:
                             raise ValueError(f'{quote_year} 年的日度收益缺少对应六月分组')
                         for model, factor in portfolio_returns(part, formation_labels).items():
                             year_portfolios[model].append(factor)
-                for model in FACTORS:
+                for model in FACTORS:# 拼接上下半年
                     year_feature_factors = pd.concat(year_portfolios[model])
-                    year_factor_table = year_market.join(
+                    year_factor_table = year_market.join(# 合并市场因子
                         year_feature_factors, validate='one_to_one'
                     ).rename_axis('date').reset_index()
-                    yearly_factors[model].append(year_factor_table)
+                    yearly_factors[model].append(year_factor_table)# 保存年度结果
             prior_labels = current_labels
 
         # 无请求交易日的历史年份也更新十二月行情和最近实际成交。
         if not december_quotes.empty:
             previous_december = december_quotes
-            last_december_trades = last_actual_trades(last_december_trades, daily_quotes, december_end)
+            last_december_trades = last_actual_trades(last_december_trades, daily_quotes, december_end)# 结合之前保存的实际交易记录和1999年全年的行情，找到截至1999年末，每只股票最近一次实际交易的日期及其流通市值。
 
     missing = pd.DatetimeIndex(requested_trading_dates).difference(covered_trade_dates)
-    if not missing.empty:
+    if not missing.empty:# 检查是否遗漏交易日
         raise ValueError(f'原始行情缺少 {len(missing)} 个交易日，首个为 {missing[0].date()}')
-    results = {}  # 正式因子表按模型存放，交易日升序。
+    results = {}  # 正式因子表按模型存放，交易日升序。拼接所有年度结果
     for model, parts in yearly_factors.items():
         formal_columns = ['date', 'rf', *factor_return_columns(model)]
         combined_factors = pd.concat(parts, ignore_index=True)
-        results[model] = combined_factors.loc[:, formal_columns].sort_values('date', ignore_index=True)
+        results[model] = combined_factors.loc[:, formal_columns].sort_values('date', ignore_index=True)# 整理正式输出的因子表
     return results
 
 
