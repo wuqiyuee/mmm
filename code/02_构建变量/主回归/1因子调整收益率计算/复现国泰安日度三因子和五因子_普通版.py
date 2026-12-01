@@ -1,4 +1,4 @@
-"""重算并保存沪深日度三因子和五因子，供主回归的因子调整收益使用。"""
+"""复刻沪深日度三因子和五因子。五因子按国泰安三种组合方式分别计算。"""
 
 from pathlib import Path
 import argparse
@@ -13,8 +13,10 @@ ROOT = Path(__file__).resolve().parents[4]
 INPUT_DIR = ROOT / 'input/CSMAR'
 OUTPUT_DIR = ROOT / '中间结果/02_变量构造结果/因子调整收益率/日度因子'
 OUTPUT_FILES = {
-    3: OUTPUT_DIR / '日度三因子.csv',
-    5: OUTPUT_DIR / '日度五因子.csv',
+    (3, 0): OUTPUT_DIR / '日度三因子.csv',
+    (5, 1): OUTPUT_DIR / '日度五因子.csv',
+    (5, 2): OUTPUT_DIR / '日度五因子_2x2.csv',
+    (5, 3): OUTPUT_DIR / '日度五因子_2x2x2x2.csv',
 }
 RATE_FILE = (
     Path.home() / 'Desktop/课程学习/研一/研一下/FF-3/input'
@@ -34,6 +36,11 @@ FACTOR_NAMES = {
     'RMW': '盈利能力', 'CMA': '投资',
 }
 FACTORS = {3: ('RiskPremium', 'SMB', 'HML'), 5: tuple(FACTOR_NAMES)}
+FIVE_FACTOR_METHODS = {1: '2×3', 2: '2×2', 3: '2×2×2×2'}
+# 结果键为（因子数，国泰安组合类型）。三因子用 0 占位。
+RESULT_KEYS = ((3, 0), (5, 1), (5, 2), (5, 3))
+# 16 个联合组合依次按规模、账面市值比、盈利和投资交叉。
+JOINT_GROUP_COLUMNS = ('size_group', 'bm5_group_2', 'op_group_2', 'inv_group_2')
 INDUSTRY_DATES = (
     ('P0201', pd.Timestamp.min, pd.Timestamp('2012-10-26')),
     ('P0207', pd.Timestamp('2012-10-26'), pd.Timestamp('2023-05-01')),
@@ -102,6 +109,12 @@ def load_financials(input_dir):
         tables.append(table.rename(columns=columns)[[*keys, *columns.values()]])# 变量重命名并选择需要保留的列
 
     balance, income, reports = tables # 给三张表命名
+    # 圣方科技年报确认 2009、2010 年无营业收支，补回导出表中的空值。
+    # https://static.cninfo.com.cn/finalpage/2011-01-08/58879029.PDF#page=28
+    no_operations = income['Stkcd'].eq(620) & income['year'].isin((2009, 2010))
+    income.loc[no_operations, ['revenue', 'cost']] = (
+        income.loc[no_operations, ['revenue', 'cost']].fillna(0)
+    )
     income['has_income_statement'] = True # 标记利润表是否存在
     reports['announced'] = pd.to_datetime(reports['announced'], format='%Y-%m-%d', errors='coerce')
     previous = balance[[*keys, 'assets']].rename(columns={'assets': 'previous_assets'}).copy() # * 是 Python 中的解包运算符（Unpacking Operator），作用是将列表中的元素逐个展开
@@ -158,7 +171,15 @@ def mark_financials(rows, industry):
             matches.append(matched.set_index('row')['finance'])
     if not matches:
         return pd.Series(False, index=rows.index)
-    return pd.concat(matches).reindex(rows.index).eq(True) # 拼接各行业标准的匹配结果，恢复原始索引顺序，并生成金融股布尔标签
+    financial = pd.concat(matches).reindex(rows.index).eq(True)
+    # 中航投资恢复上市时已经营金融业务，原行业表到 2013-04-01 才标为金融。
+    # https://static.cninfo.com.cn/finalpage/2012-08-23/61464936.PDF#page=11
+    finance_after_restructuring = (
+        rows['Stkcd'].eq(600705)
+        & rows['date'].ge('2012-08-30')
+        & rows['date'].lt('2013-04-01')
+    )
+    return financial | finance_after_restructuring
 
 
 def read_daily_years(input_dir, end_year, trading_days, shares, companies):
@@ -288,6 +309,18 @@ def form_portfolios(
             np.select([values.ge(high), values.lt(low), values.notna() & pd.notna(low)],
                       ['H', 'L', 'M'], default=''), index=values.index,
         ).replace('', np.nan)
+
+    # 两种新增口径共用独立二分标签。主板各特征中位数为首轮复刻设定。
+    for feature_name in ('bm5', 'op', 'inv'):
+        group_column = f'{feature_name}_group_2'
+        values = december_features[feature_name]
+        midpoint = values.loc[december_main].median()
+        december_features[group_column] = pd.Series(
+            np.select([values.ge(midpoint), values.lt(midpoint)], ['H', 'L'], default=''),
+            index=values.index,
+        ).replace('', np.nan)
+        feature_group_columns.append(group_column)
+
     return june_members[['size_group', *WEIGHTS.values()]].join( # 合并规模分组和特征分组
         december_features[feature_group_columns], how='inner'
     ).reset_index()
@@ -357,6 +390,44 @@ def make_ff_2x3_factors(group_returns: pd.DataFrame, feature_name: str) -> pd.Da
     return daily_spreads.rename_axis('date')
 
 
+def make_ff_2x2_factors(group_returns, feature_name):
+    """用规模与单项特征交叉得到的四个组合计算收益差。"""
+    columns = ['size_group', f'{feature_name}_group_2']
+    four_groups = pd.MultiIndex.from_product([('S', 'B'), ('L', 'H')], names=columns)
+    wide_returns = group_returns.pivot(
+        index='date', columns=columns, values='portfolio_return'
+    ).reindex(columns=four_groups)
+    small_low, small_high = wide_returns[('S', 'L')], wide_returns[('S', 'H')]
+    big_low, big_high = wide_returns[('B', 'L')], wide_returns[('B', 'H')]
+    return pd.DataFrame({
+        f'size_{feature_name}': (small_low + small_high) / 2 - (big_low + big_high) / 2,
+        feature_name: (small_high + big_high) / 2 - (small_low + big_low) / 2,
+    }, index=wide_returns.index)
+
+
+def make_ff_16_factors(group_returns):
+    """对四项标签交叉得到的 16 个组合，按每个维度做两侧等权收益差。"""
+    sixteen_groups = pd.MultiIndex.from_product(
+        [('S', 'B'), ('L', 'H'), ('L', 'H'), ('L', 'H')], names=JOINT_GROUP_COLUMNS,
+    )
+    wide_returns = group_returns.pivot(
+        index='date', columns=list(JOINT_GROUP_COLUMNS), values='portfolio_return'
+    ).reindex(columns=sixteen_groups)
+    factors = pd.DataFrame(index=wide_returns.index)
+    for factor, dimension, long_group, short_group in (
+        ('SMB', 'size_group', 'S', 'B'),
+        ('HML', 'bm5_group_2', 'H', 'L'),
+        ('RMW', 'op_group_2', 'H', 'L'),
+        ('CMA', 'inv_group_2', 'L', 'H'),
+    ):
+        labels = wide_returns.columns.get_level_values(dimension)
+        # 每侧固定八个组合。首轮按必需组合缺失则因子缺失处理。
+        long_return = wide_returns.loc[:, labels == long_group].mean(axis=1, skipna=False)
+        short_return = wide_returns.loc[:, labels == short_group].mean(axis=1, skipna=False)
+        factors[factor] = long_return - short_return
+    return factors
+
+
 def market_returns(daily_quotes, previous_december_quotes, trading_day_numbers, risk_free_rates):
     cols = ['Stkcd', 'date', 'Filling', 'offer_return', 'daily_float_cap', 'daily_total_cap']
     sample = pd.concat(# 拼接上年年末的行情，拼接1999年末行情，主要是为了解决2000年第一个交易日缺少上一交易日市值的问题。
@@ -380,7 +451,7 @@ def market_returns(daily_quotes, previous_december_quotes, trading_day_numbers, 
 
 
 def portfolio_returns(daily_quotes, formation_labels):
-    """按固定六月权重计算六组日收益，再计算组合间收益差。"""
+    """按固定六月权重计算组合日收益，再合成各口径的因子。"""
     valid_quotes = daily_quotes['Filling'].eq(0) & daily_quotes['Dretwd'].notna() # 筛选有效日行情：排除填充和考虑现金红利再投资的日收益率的情况
     labeled_quotes = daily_quotes.loc[valid_quotes].merge(# 将日行情与组合标签匹配
         formation_labels, on='Stkcd', how='inner', validate='many_to_one',
@@ -388,8 +459,11 @@ def portfolio_returns(daily_quotes, formation_labels):
     exclude_profitability = ( # 处理金融行业股票
         labeled_quotes['date'].lt(PROFIT_CHANGE) & labeled_quotes['financial']
     )
-    labeled_quotes.loc[exclude_profitability, 'op_group'] = np.nan
-    model_parts = {3: [], 5: []} # 构建因子特征
+    labeled_quotes.loc[exclude_profitability, ['op_group', 'op_group_2']] = np.nan
+    model_parts = {key: [] for key in RESULT_KEYS}
+    # 联合组合只有在规模和三项特征的标签都有效时才可入组。
+    joint_input_columns = ['date', *JOINT_GROUP_COLUMNS, 'offer_return', *WEIGHTS.values()]
+    joint_quotes = labeled_quotes[joint_input_columns].dropna(subset=list(JOINT_GROUP_COLUMNS))
     for weight_method, weight_column in WEIGHTS.items():
         spread_parts = []
         for feature_name in ('bm3', 'bm5', 'op', 'inv'):
@@ -406,9 +480,34 @@ def portfolio_returns(daily_quotes, formation_labels):
             'SMB': feature_spreads[['size_bm5', 'size_op', 'size_inv']].mean(axis=1, skipna=False),
             'HML': feature_spreads['bm5'], 'RMW': feature_spreads['op'], 'CMA': -feature_spreads['inv'],
         })
-        model_parts[3].append(three_factors.add_suffix(str(weight_method)))
-        model_parts[5].append(five_factors.add_suffix(str(weight_method)))
-    return {model: pd.concat(parts, axis=1) for model, parts in model_parts.items()} # 合并两种加权结果
+        model_parts[(3, 0)].append(three_factors.add_suffix(str(weight_method)))
+        model_parts[(5, 1)].append(five_factors.add_suffix(str(weight_method)))
+
+        # 规模与每项特征分别交叉，每项使用自身有值的股票。
+        two_by_two_spreads = []
+        for feature_name in ('bm5', 'op', 'inv'):
+            group_column = f'{feature_name}_group_2'
+            feature_quotes = labeled_quotes.loc[labeled_quotes[group_column].notna()]
+            group_returns = weighted_mean_by_group(
+                feature_quotes, ['date', 'size_group', group_column],
+                'offer_return', weight_column, 'portfolio_return',
+            )
+            two_by_two_spreads.append(make_ff_2x2_factors(group_returns, feature_name))
+        spreads = pd.concat(two_by_two_spreads, axis=1)
+        two_by_two_factors = pd.DataFrame({
+            'SMB': spreads[['size_bm5', 'size_op', 'size_inv']].mean(axis=1, skipna=False),
+            'HML': spreads['bm5'], 'RMW': spreads['op'], 'CMA': -spreads['inv'],
+        })
+        model_parts[(5, 2)].append(two_by_two_factors.add_suffix(str(weight_method)))
+
+        joint_returns = weighted_mean_by_group(
+            joint_quotes, ['date', *JOINT_GROUP_COLUMNS],
+            'offer_return', weight_column, 'portfolio_return',
+        )
+        joint_factors = make_ff_16_factors(joint_returns)
+        model_parts[(5, 3)].append(joint_factors.add_suffix(str(weight_method)))
+
+    return {key: pd.concat(parts, axis=1) for key, parts in model_parts.items()}
 
 
 def calculate_factors(input_dir, rate_file, start, end):
@@ -445,7 +544,7 @@ def calculate_factors(input_dir, rate_file, start, end):
         dtype={'Stkcd': 'int32'}, parse_dates=['Listdt'],
     ).drop_duplicates('Stkcd').set_index('Stkcd')
 
-    yearly_factors = {3: [], 5: []} # 准备存放因子计算结果，后续每计算完一年的因子收益率，就向对应的列表中添加一张 DataFrame
+    yearly_factors = {key: [] for key in RESULT_KEYS}  # 各口径的年度日收益。
     prior_labels = None # 用于存储上一年度六月形成的投资组合分组标签
     last_december_trades = previous_december = None # 截至上一年十二月末的最近实际交易记录和上一年十二月末的股票行情数据
     covered_trade_dates = pd.DatetimeIndex([])# 创建一个空的日期索引，用于记录后续已经覆盖的交易日，最终检查因子计算是否遗漏交易日
@@ -488,20 +587,20 @@ def calculate_factors(input_dir, rate_file, start, end):
                 year_market = market_returns( # 市场风险溢价因子
                     daily_quotes, previous_december, trading_day_numbers, year_risk_free
                 )
-                year_portfolios = {3: [], 5: []}# 初始化结果容器
+                year_portfolios = {key: [] for key in RESULT_KEYS}
                 for second_half, formation_labels in ((False, prior_labels), (True, current_labels)):# 分别计算上半年和下半年的组合收益率
                     part = selected_quotes.loc[selected_quotes['date'].dt.month.ge(7).eq(second_half)]# 提取对应半年的日行情
                     if not part.empty:
                         if formation_labels is None:
                             raise ValueError(f'{quote_year} 年的日度收益缺少对应六月分组')
-                        for model, factor in portfolio_returns(part, formation_labels).items():
-                            year_portfolios[model].append(factor)
-                for model in FACTORS:# 拼接上下半年
-                    year_feature_factors = pd.concat(year_portfolios[model])
+                        for key, factor in portfolio_returns(part, formation_labels).items():
+                            year_portfolios[key].append(factor)
+                for key, half_tables in year_portfolios.items():
+                    year_feature_factors = pd.concat(half_tables)
                     year_factor_table = year_market.join(# 合并市场因子
                         year_feature_factors, validate='one_to_one'
                     ).rename_axis('date').reset_index()
-                    yearly_factors[model].append(year_factor_table)# 保存年度结果
+                    yearly_factors[key].append(year_factor_table)
             prior_labels = current_labels
 
         # 无请求交易日的历史年份也更新十二月行情和最近实际成交。
@@ -512,43 +611,59 @@ def calculate_factors(input_dir, rate_file, start, end):
     missing = pd.DatetimeIndex(requested_trading_dates).difference(covered_trade_dates)
     if not missing.empty:# 检查是否遗漏交易日
         raise ValueError(f'原始行情缺少 {len(missing)} 个交易日，首个为 {missing[0].date()}')
-    results = {}  # 正式因子表按模型存放，交易日升序。拼接所有年度结果
-    for model, parts in yearly_factors.items():
+    results = {}  # 按模型和组合类型保留正式因子列，交易日升序。
+    for (model, method), parts in yearly_factors.items():
         formal_columns = ['date', 'rf', *factor_return_columns(model)]
         combined_factors = pd.concat(parts, ignore_index=True)
-        results[model] = combined_factors.loc[:, formal_columns].sort_values('date', ignore_index=True)# 整理正式输出的因子表
+        results[(model, method)] = combined_factors.loc[:, formal_columns].sort_values(
+            'date', ignore_index=True
+        )
     return results
 
 
 def load_official(input_dir):
+    """读入同一市场的发布值，逐个组合类型保留各自交易日序列。"""
     result = {}
     for model, file in ((3, 'STK_MKT_THRFACDAY.csv'), (5, 'STK_MKT_FIVEFACDAY.csv')):
         data = pd.read_csv(input_path(Path(input_dir), file), parse_dates=['TradingDate'])
-        subset = data['MarkettypeID'].eq('P9714')
-        if model == 5:
-            subset &= data['Portfolios'].eq(1)
-        cols = factor_return_columns(model)
-        result[model] = data.loc[subset, ['TradingDate', *cols]].rename(columns={'TradingDate': 'date'})
+        market = data.loc[data['MarkettypeID'].eq('P9714')]
+        cols = ['TradingDate', *factor_return_columns(model)]
+        if model == 3:
+            result[(3, 0)] = market[cols].rename(columns={'TradingDate': 'date'})
+            continue
+        for method in FIVE_FACTOR_METHODS:
+            result[(5, method)] = market.loc[
+                market['Portfolios'].eq(method), cols
+            ].rename(columns={'TradingDate': 'date'})
     return result
 
 
 def comparison_metrics(results, official, start, end):
+    """分别核对各方法的同日收益、误差和缺失情况。"""
     rows = []
-    for model, table in results.items():
+    for (model, method), table in results.items():
         current = table.loc[table['date'].between(start, end)]
-        if current.empty:
+        ref = official[(model, method)]
+        ref = ref.loc[ref['date'].between(start, end)]
+        if current.empty and ref.empty:
             continue
-        ref = official[model]
-        joined = current.merge(ref, on='date', how='left', suffixes=('_calc', '_official'), validate='one_to_one')
-        for factor in FACTORS[model]:
+        joined = current.merge(
+            ref, on='date', how='outer', suffixes=('_calc', '_official'), validate='one_to_one'
+        )
+        for factor in FACTORS[model]:# 计算误差
             for i in WEIGHTS:
                 col = f'{factor}{i}'
                 actual, target = joined[f'{col}_calc'], joined[f'{col}_official']
                 error = (actual - target) * 10_000
                 rows.append({
                     '模型': '三因子' if model == 3 else '五因子',
+                    '组合方式': FIVE_FACTOR_METHODS[method] if model == 5 else '2×3',
                     '因子': FACTOR_NAMES[factor], '加权': '流通市值' if i == 1 else '总市值',
-                    '交易日数': int(error.count()), '相关系数': actual.corr(target),
+                    '配对交易日': int(error.count()),
+                    '官方有效日数': int(target.notna().sum()),
+                    '官方有值自算缺失日数': int((target.notna() & actual.isna()).sum()),
+                    '自算有值官方缺失日数': int((actual.notna() & target.isna()).sum()),
+                    '相关系数': actual.corr(target),
                     '均方根误差（基点）': np.sqrt(error.pow(2).mean()),
                     '平均绝对误差（基点）': error.abs().mean(), '平均偏差（基点）': error.mean(),
                 })
@@ -561,6 +676,8 @@ def build_argument_parser(description):
     parser.add_argument('--rate-file', type=Path, default=RATE_FILE, help='三个月定存基准利率文件')
     parser.add_argument('--start', type=pd.Timestamp, default=START, help='起始日期，默认 2000-01-01')
     parser.add_argument('--end', type=pd.Timestamp, default=END, help='终止日期，默认 2026-08-19')
+    parser.add_argument('--compare-only', action='store_true', help='只计算并显示对照统计，不保存结果文件')
+    parser.add_argument('--output-dir', type=Path, default=OUTPUT_DIR, help='因子结果保存目录')
     return parser
 
 
@@ -573,13 +690,13 @@ def validate_arguments(parser, args):
         parser.error(f'找不到基准利率表 {args.rate_file}，请指定利率文件路径')
 
 
-def save_daily_factors(results):
+def save_daily_factors(results, output_files):
     """每张表一行一个交易日，保存小数形式的因子收益和无风险利率。"""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    next(iter(output_files.values())).parent.mkdir(parents=True, exist_ok=True)
     created = []
     try:
-        for model, path in OUTPUT_FILES.items():
-            table = results[model]
+        for key, path in output_files.items():
+            table = results[key]
             with path.open('x', encoding='utf-8-sig', newline='') as file:
                 created.append(path)
                 table.to_csv(file, index=False, date_format='%Y-%m-%d')
@@ -595,26 +712,31 @@ def main():
     parser = build_argument_parser(__doc__)
     args = parser.parse_args()
     validate_arguments(parser, args)
-    for path in OUTPUT_FILES.values():
-        if path.exists():
-            parser.error(f'输出文件已存在，请先核对并移走旧文件，避免覆盖。{path}')
+    output_files = {key: args.output_dir / path.name for key, path in OUTPUT_FILES.items()}
+    if not args.compare_only:
+        for path in output_files.values():
+            if path.exists():
+                parser.error(f'输出文件已存在，请使用不同的保存目录，避免覆盖。{path}')
     results = calculate_factors(args.input_dir, args.rate_file, args.start, args.end)
     official = load_official(args.input_dir)
     for title, period_start, period_end in (
+        ('所选完整区间', START, END),
         ('主样本', START, MAIN_END),
+        ('2023 年换组前', START, PROFIT_CHANGE - pd.Timedelta(days=1)),
         ('2023 年下半年至 2025 年', PROFIT_CHANGE, MAIN_END),
         ('2026 年上半年', pd.Timestamp('2026-01-01'), pd.Timestamp('2026-06-30')),
         ('2026 年六月换组后', pd.Timestamp('2026-07-01'), END),
     ):
-        begin, end = max(args.start, period_start), min(args.end, period_end)
-        if begin > end:
+        begin, end = max(args.start, period_start), min(args.end, period_end)# 确定实际检验区间
+        if begin > end:# 计算并打印检验结果
             continue
         comparison = comparison_metrics(results, official, begin, end)
         if not comparison.empty:
             print(f'\n{title}  {begin.date()} 至 {end.date()}')
             with pd.option_context('display.unicode.east_asian_width', True):
                 print(comparison.to_string(index=False, float_format=lambda value: f'{value:.6f}'))
-    save_daily_factors(results)
+    if not args.compare_only:
+        save_daily_factors(results, output_files)
 
 
 if __name__ == '__main__':

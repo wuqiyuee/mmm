@@ -64,13 +64,25 @@ FACTORS: Final[dict[int, tuple[str, ...]]] = {
     3: ('RiskPremium', 'SMB', 'HML'),
     5: tuple(FACTOR_NAMES),
 }
+# 键为（因子模型，国泰安组合类型）。三因子用 0 表示固定分组。
+FIVE_FACTOR_METHODS: Final = {1: '2×3', 2: '2×2', 3: '2×2×2×2'}
+RESULT_KEYS: Final = ((3, 0), (5, 1), (5, 2), (5, 3))
+RESULT_NAMES: Final = {
+    (3, 0): '三因子',
+    **{(5, method): f'五因子（{label}）' for method, label in FIVE_FACTOR_METHODS.items()},
+}
+# 五因子两种二分法共同使用的三项特征，以及 16 组的四维标签列。
+FIVE_FACTOR_FEATURES: Final = ('bm5', 'op', 'inv')
+JOINT_GROUP_COLUMNS: Final = ('size_group', 'bm5_group_2', 'op_group_2', 'inv_group_2')
 INDUSTRY_DATES: Final[tuple[tuple[str, pd.Timestamp, pd.Timestamp], ...]] = (
     ('P0201', pd.Timestamp.min, pd.Timestamp('2012-10-26')),
     ('P0207', pd.Timestamp('2012-10-26'), pd.Timestamp('2023-05-01')),
     ('P0221', pd.Timestamp('2023-05-01'), pd.Timestamp.max),
 )
 PERIODS: Final[tuple[tuple[str, pd.Timestamp, pd.Timestamp], ...]] = (
+    ('所选完整区间', START, END),
     ('主样本', START, MAIN_END),
+    ('2023 年换组前', START, PROFIT_CHANGE - pd.Timedelta(days=1)),
     ('2023 年下半年至 2025 年', PROFIT_CHANGE, MAIN_END),
     ('2026 年上半年', pd.Timestamp('2026-01-01'), pd.Timestamp('2026-06-30')),
     ('2026 年六月换组后', pd.Timestamp('2026-07-01'), END),
@@ -339,7 +351,7 @@ del rate_source, eligible_rates, matched_rates, daily_rates
 
 
 # %% 02. 读取国泰安发布的因子对照表
-official: dict[int, pd.DataFrame] = {}
+official: dict[tuple[int, int], pd.DataFrame] = {}
 official_model: int
 official_filename: str
 for official_model, official_filename in (
@@ -349,39 +361,38 @@ for official_model, official_filename in (
     official_source: pd.DataFrame = pd.read_csv(
         input_path(input_dir, official_filename), parse_dates=['TradingDate']
     )
-    official_market: pd.Series = official_source['MarkettypeID'].eq('P9714')
-    official_selection: pd.Series = official_market.copy()
-    official_reason: str = '保留沪深指定市场 P9714 的日度因子。'
-    if official_model == 5:
-        official_selection &= official_source['Portfolios'].eq(1)
-        official_reason += '五因子保留组合方式代码 1。'
-    official_columns: list[str] = factor_return_columns(official_model)
-    official_table: pd.DataFrame = official_source.loc[
-        official_selection, ['TradingDate', *official_columns]
-    ].rename(columns={'TradingDate': 'date'})
-    official[official_model] = official_table
-    official_date_window: pd.Series = official_source['TradingDate'].isin(
-        preview_trading_dates
-    )
-    official_before_rows: pd.DataFrame = official_source.loc[
-        official_market & official_date_window
-    ].sort_values('TradingDate', ascending=False, kind='stable')
-    official_after_rows: pd.DataFrame = official_table.loc[
-        official_table['date'].isin(preview_trading_dates)
+    official_market: pd.DataFrame = official_source.loc[
+        official_source['MarkettypeID'].eq('P9714')
     ]
-    show_stage(
-        f'国泰安{official_model}因子对照表 {official_filename}',
-        before=official_source,
-        after=official_table,
-        keys='交易日 TradingDate、市场 MarkettypeID。五因子另取组合方式 Portfolios。',
-        reasons=official_reason,
-        before_rows=official_before_rows,
-        after_rows=official_after_rows,
-    )
-del (
-    official_source, official_before_rows, official_after_rows,
-    official_market, official_selection, official_date_window,
-)
+    official_columns: list[str] = factor_return_columns(official_model)
+    official_methods = FIVE_FACTOR_METHODS if official_model == 5 else (0,)
+    for method in official_methods:
+        result_key = (official_model, method)
+        method_rows = (
+            official_market.loc[official_market['Portfolios'].eq(method)]
+            if official_model == 5 else official_market
+        )
+        official_table = method_rows[['TradingDate', *official_columns]].rename(
+            columns={'TradingDate': 'date'}
+        )
+        if official_table['date'].duplicated().any():
+            raise ValueError(f'国泰安{RESULT_NAMES[result_key]}同一交易日出现多条记录')
+        official[result_key] = official_table
+        show_stage(
+            f'国泰安{RESULT_NAMES[result_key]}对照表 {official_filename}',
+            before=official_source,
+            after=official_table,
+            keys='交易日 TradingDate、市场 MarkettypeID。五因子另取组合方式 Portfolios。',
+            reasons=(
+                f'保留沪深指定市场 P9714 的日度因子，五因子组合类型取 {method}。'
+                if official_model == 5 else '保留沪深指定市场 P9714 的日度三因子。'
+            ),
+            before_rows=method_rows.loc[
+                method_rows['TradingDate'].isin(preview_trading_dates)
+            ].sort_values('TradingDate', ascending=False, kind='stable'),
+            after_rows=official_table.loc[official_table['date'].isin(preview_trading_dates)],
+        )
+del official_source, official_market, method_rows, official_table
 
 
 # %% 03. 合并年报并计算账面权益、营业利润和投资增长
@@ -468,6 +479,12 @@ annual_balance: pd.DataFrame
 annual_income: pd.DataFrame
 annual_announcements: pd.DataFrame
 annual_balance, annual_income, annual_announcements = annual_tables
+# 圣方科技年报确认 2009、2010 年无营业收支，补回导出表中的空值。
+# https://static.cninfo.com.cn/finalpage/2011-01-08/58879029.PDF#page=28
+no_operations: pd.Series = annual_income['Stkcd'].eq(620) & annual_income['year'].isin((2009, 2010))
+annual_income.loc[no_operations, ['revenue', 'cost']] = (
+    annual_income.loc[no_operations, ['revenue', 'cost']].fillna(0)
+)
 annual_income['has_income_statement'] = True
 annual_announcements['announced'] = pd.to_datetime(
     annual_announcements['announced'], format='%Y-%m-%d', errors='coerce'
@@ -746,7 +763,15 @@ def mark_financials(
             finance_matches.append(finance_flags)
     if not finance_matches:
         return pd.Series(False, index=observations.index)
-    return pd.concat(finance_matches).reindex(observations.index).eq(True)
+    financial: pd.Series = pd.concat(finance_matches).reindex(observations.index).eq(True)
+    # 中航投资恢复上市时已经营金融业务，原行业表到 2013-04-01 才标为金融。
+    # https://static.cninfo.com.cn/finalpage/2012-08-23/61464936.PDF#page=11
+    finance_after_restructuring: pd.Series = (
+        observations['Stkcd'].eq(600705)
+        & observations['date'].ge('2012-08-30')
+        & observations['date'].lt('2013-04-01')
+    )
+    return financial | finance_after_restructuring
 
 
 def read_daily_years(
@@ -1198,6 +1223,25 @@ def form_portfolios(
                 f'30% = {lower_breakpoint:g}，70% = {upper_breakpoint:g}', None,
             ))
 
+    # 二分标签单独保存，等于中位数归高组，缺失值保留为空。
+    for feature_name in FIVE_FACTOR_FEATURES:
+        feature_values = december_features[feature_name]
+        median_breakpoint = feature_values.loc[december_main_board].median()
+        binary_column = f'{feature_name}_group_2'
+        december_features[binary_column] = pd.Series(
+            np.select(
+                [feature_values.ge(median_breakpoint), feature_values.lt(median_breakpoint)],
+                ['H', 'L'],
+                default='',
+            ),
+            index=feature_values.index,
+        ).replace('', np.nan)
+        feature_group_columns.append(binary_column)
+        if preview_entries is not None:
+            preview_entries.append((
+                f'  {feature_name} 的主板二分断点：中位数 = {median_breakpoint:g}', None,
+            ))
+
     june_weight_columns: list[str] = ['size_group', *WEIGHTS.values()]
     june_weights: pd.DataFrame = june_members[june_weight_columns]
     formation_labels: pd.DataFrame = june_weights.join(
@@ -1210,8 +1254,8 @@ def form_portfolios(
             after=formation_labels,
             keys='六月规模、权重与上年末特征标签按 Stkcd 内连接',
             reasons=(
-                '只保留两个截面都有的股票。按主板 30% 和 70% 断点分低、中、高组，'
-                '单项特征缺失时相应标签为空。'
+                '只保留两个截面都有的股票。主板 30% 和 70% 分位数用于三分标签，'
+                '中位数用于二分标签。单项特征缺失时相应标签为空。'
             ),
             before_rows=stock_sample(june_weights, stock_code).reset_index(),
             after_rows=stock_sample(formation_labels, stock_code),
@@ -1229,7 +1273,7 @@ def form_portfolios(
     return formation_labels
 
 
-# %% 06. 市值加权、六组收益与因子公式
+# %% 06. 市值加权、组合收益与因子公式
 def weighted_mean_by_group(
     observations: pd.DataFrame,
     group_columns: Sequence[str],
@@ -1308,6 +1352,50 @@ def make_ff_2x3_factors(
         - (wide_returns[('S', 'L')] + wide_returns[('B', 'L')]) / 2
     )
     return daily_spreads.rename_axis('date')
+
+
+def make_ff_2x2_factors(
+    group_returns: pd.DataFrame, feature_name: str
+) -> pd.DataFrame:
+    """由同一项特征的四组收益计算规模差和特征差。"""
+    group_column = f'{feature_name}_group_2'
+    four_groups = pd.MultiIndex.from_product(
+        [['S', 'B'], ['L', 'H']], names=['size_group', group_column],
+    )
+    wide_returns = group_returns.pivot(
+        index='date', columns=['size_group', group_column], values='portfolio_return',
+    ).reindex(columns=four_groups)
+    small_low, small_high = wide_returns[('S', 'L')], wide_returns[('S', 'H')]
+    big_low, big_high = wide_returns[('B', 'L')], wide_returns[('B', 'H')]
+    return pd.DataFrame({
+        f'size_{feature_name}': (small_low + small_high) / 2 - (big_low + big_high) / 2,
+        feature_name: (small_high + big_high) / 2 - (small_low + big_low) / 2,
+    }, index=wide_returns.index)
+
+
+def make_ff_16_factors(group_returns: pd.DataFrame) -> pd.DataFrame:
+    """四维联合分组后，每个因子对两侧各八组的等权收益作差。"""
+    sixteen_groups = pd.MultiIndex.from_product(
+        [['S', 'B'], ['L', 'H'], ['L', 'H'], ['L', 'H']],
+        names=JOINT_GROUP_COLUMNS,
+    )
+    wide_returns = group_returns.pivot(
+        index='date', columns=list(JOINT_GROUP_COLUMNS), values='portfolio_return',
+    ).reindex(columns=sixteen_groups)
+    factors = pd.DataFrame(index=wide_returns.index)
+    for factor, group_column, long_label, short_label in (
+        ('SMB', 'size_group', 'S', 'B'),
+        ('HML', 'bm5_group_2', 'H', 'L'),
+        ('RMW', 'op_group_2', 'H', 'L'),
+        ('CMA', 'inv_group_2', 'L', 'H'),
+    ):
+        axis_labels = sixteen_groups.get_level_values(group_column)
+        # 每一侧的八组都需有收益，整组缺失时不将其按零参与计算。
+        factors[factor] = (
+            wide_returns.loc[:, axis_labels == long_label].mean(axis=1, skipna=False)
+            - wide_returns.loc[:, axis_labels == short_label].mean(axis=1, skipna=False)
+        )
+    return factors
 
 
 def market_returns(
@@ -1433,8 +1521,8 @@ def portfolio_returns(
     preview_day: pd.Timestamp | None,
     stock_code: int | None,
     preview_entries: list[PreviewEntry],
-) -> tuple[dict[int, pd.DataFrame], list[pd.DataFrame], list[pd.DataFrame]]:
-    """按六月市值加权六组收益，计算因子并截取实际计算表。"""
+) -> tuple[dict[tuple[int, int], pd.DataFrame], list[pd.DataFrame], list[pd.DataFrame]]:
+    """按六月市值加权各组收益，计算因子并截取实际计算表。"""
     valid_quotes: pd.Series = (  # 原始收益用于筛选，修正后收益用于加权。
         daily_quotes['Filling'].eq(0) & daily_quotes['Dretwd'].notna()
     )
@@ -1444,7 +1532,9 @@ def portfolio_returns(
     exclude_profitability: pd.Series = (
         labeled_quotes['date'].lt(PROFIT_CHANGE) & labeled_quotes['financial']
     )
-    labeled_quotes.loc[exclude_profitability, 'op_group'] = np.nan
+    labeled_quotes.loc[exclude_profitability, ['op_group', 'op_group_2']] = np.nan
+    joint_input_columns = ['date', *JOINT_GROUP_COLUMNS, 'offer_return', *WEIGHTS.values()]
+    joint_quotes = labeled_quotes[joint_input_columns].dropna(subset=list(JOINT_GROUP_COLUMNS))
 
     formation_stock: pd.DataFrame = pd.DataFrame()
     observed_stock: pd.DataFrame = pd.DataFrame()
@@ -1475,6 +1565,7 @@ def portfolio_returns(
                 [
                     'Stkcd', 'date', 'size_group',
                     'bm3_group', 'bm5_group', 'op_group', 'inv_group',
+                    *JOINT_GROUP_COLUMNS[1:],
                     'float_cap', 'total_cap', 'offer_return',
                 ]
             ],
@@ -1502,7 +1593,9 @@ def portfolio_returns(
                     f'指定股票 {stock_code:06d} 未进入日度特征组合，{stock_exclusion}。', None,
                 ))
 
-    model_parts: dict[int, list[pd.DataFrame]] = {3: [], 5: []}
+    model_parts: dict[tuple[int, int], list[pd.DataFrame]] = {
+        key: [] for key in RESULT_KEYS
+    }
     group_previews: list[pd.DataFrame] = []
     stock_group_previews: list[pd.DataFrame] = []
     if preview_day is not None:
@@ -1532,7 +1625,8 @@ def portfolio_returns(
                 day_groups: pd.DataFrame = (
                     group_returns.loc[group_returns['date'].eq(preview_day)]
                     .rename(columns={group_column: 'feature_group'})
-                    .assign(weight_method=weight_method, signal=feature_name)
+                    .assign(weight_method=weight_method, signal=feature_name,
+                            portfolio_type=0 if feature_name == 'bm3' else 1)
                 )
                 group_previews.append(day_groups)
                 if not stock_labels_for_day.empty:
@@ -1594,8 +1688,49 @@ def portfolio_returns(
             'RMW': feature_spreads['op'],
             'CMA': -feature_spreads['inv'],  # 投资因子为低投资减高投资。
         })
-        model_parts[3].append(three_factors.add_suffix(str(weight_method)))
-        model_parts[5].append(five_factors.add_suffix(str(weight_method)))
+        model_parts[(3, 0)].append(three_factors.add_suffix(str(weight_method)))
+        model_parts[(5, 1)].append(five_factors.add_suffix(str(weight_method)))
+
+        # 两两交叉时，各项特征使用自己的有效股票样本。
+        binary_spreads = []
+        for feature_name in FIVE_FACTOR_FEATURES:
+            group_column = f'{feature_name}_group_2'
+            group_returns, _ = weighted_mean_by_group(
+                labeled_quotes.loc[labeled_quotes[group_column].notna()],
+                ['date', 'size_group', group_column],
+                'offer_return', weight_column, 'portfolio_return',
+            )
+            binary_spreads.append(make_ff_2x2_factors(group_returns, feature_name))
+            if preview_day is not None:
+                group_previews.append(
+                    group_returns.loc[group_returns['date'].eq(preview_day)]
+                    .rename(columns={group_column: 'feature_group'})
+                    .assign(weight_method=weight_method, signal=feature_name, portfolio_type=2)
+                )
+        binary_returns = pd.concat(binary_spreads, axis=1)
+        five_factors_2x2 = pd.DataFrame({
+            'SMB': binary_returns[['size_bm5', 'size_op', 'size_inv']].mean(
+                axis=1, skipna=False
+            ),
+            'HML': binary_returns['bm5'],
+            'RMW': binary_returns['op'],
+            'CMA': -binary_returns['inv'],
+        })
+        model_parts[(5, 2)].append(five_factors_2x2.add_suffix(str(weight_method)))
+
+        # 四维联合分组沿用同一套二分标签，只使用标签齐全的股票。
+        joint_group_returns, _ = weighted_mean_by_group(
+            joint_quotes, ['date', *JOINT_GROUP_COLUMNS],
+            'offer_return', weight_column, 'portfolio_return',
+        )
+        five_factors_16 = make_ff_16_factors(joint_group_returns)
+        model_parts[(5, 3)].append(five_factors_16.add_suffix(str(weight_method)))
+        if preview_day is not None:
+            group_previews.append(
+                joint_group_returns.loc[joint_group_returns['date'].eq(preview_day)]
+                .assign(weight_method=weight_method, portfolio_type=3)
+            )
+
         if preview_day is not None:
             display_model_factors: pd.DataFrame = pd.concat([
                 three_factors.add_suffix('_三因子'),
@@ -1618,11 +1753,10 @@ def portfolio_returns(
                 ),
                 preview_entries=preview_entries,
             )
-    model_results: dict[int, pd.DataFrame] = {}
-    model_number: int
-    model_tables: list[pd.DataFrame]
-    for model_number, model_tables in model_parts.items():
-        model_results[model_number] = pd.concat(model_tables, axis=1)
+    model_results = {
+        key: pd.concat(model_tables, axis=1)
+        for key, model_tables in model_parts.items()
+    }
     return model_results, group_previews, stock_group_previews
 
 
@@ -1636,7 +1770,9 @@ else:
         f'采用 {trace_formation_year} 年六月换组'
     )
 
-yearly_factors: dict[int, list[pd.DataFrame]] = {3: [], 5: []}
+yearly_factors: dict[tuple[int, int], list[pd.DataFrame]] = {
+    key: [] for key in RESULT_KEYS
+}
 prior_labels: pd.DataFrame | None = None
 previous_december: pd.DataFrame | None = None
 last_december_trades: pd.DataFrame | None = None  # 每股截至上年末的最近非填充行情。
@@ -1752,7 +1888,9 @@ for quote_year, daily_quotes in read_daily_years(
                 market_preview_table = nearby_date_rows(
                     year_market_table, trace_date
                 ).copy()
-            year_portfolios: dict[int, list[pd.DataFrame]] = {3: [], 5: []}
+            year_portfolios: dict[tuple[int, int], list[pd.DataFrame]] = {
+                key: [] for key in RESULT_KEYS
+            }
             # 当年上半年沿用上一轮标签，下半年使用当年六月标签。
             second_half: bool
             effective_labels: pd.DataFrame | None
@@ -1772,7 +1910,7 @@ for quote_year, daily_quotes in read_daily_years(
                     and (trace_date.month >= 7) == second_half
                     else None
                 )
-                half_factors: dict[int, pd.DataFrame]
+                half_factors: dict[tuple[int, int], pd.DataFrame]
                 half_group_preview: list[pd.DataFrame]
                 half_stock_preview: list[pd.DataFrame]
                 (
@@ -1783,23 +1921,22 @@ for quote_year, daily_quotes in read_daily_years(
                 )
                 group_preview_parts.extend(half_group_preview)
                 stock_group_preview_parts.extend(half_stock_preview)
-                half_model: int
+                half_key: tuple[int, int]
                 half_table: pd.DataFrame
-                for half_model, half_table in half_factors.items():
-                    year_portfolios[half_model].append(half_table)
+                for half_key, half_table in half_factors.items():
+                    year_portfolios[half_key].append(half_table)
 
-            model_number: int
-            for model_number in FACTORS:
+            for key in RESULT_KEYS:
                 year_feature_factors: pd.DataFrame = pd.concat(
-                    year_portfolios[model_number]
+                    year_portfolios[key]
                 )
                 year_factor_table: pd.DataFrame = year_market.join(
                     year_feature_factors, validate='one_to_one'
                 ).rename_axis('date').reset_index()
-                yearly_factors[model_number].append(year_factor_table)
+                yearly_factors[key].append(year_factor_table)
                 if year_preview_day is not None:
                     show_stage(
-                        f'{quote_year} 年市场收益与{model_number}因子组合收益合并',
+                        f'{quote_year} 年市场收益与{RESULT_NAMES[key]}组合收益合并',
                         before=year_market_table,
                         after=year_factor_table,
                         keys='date 一对一左连接市场与特征因子',
@@ -1858,10 +1995,10 @@ if not missing_dates.empty:
         f'首个为 {missing_dates[0].date()}'
     )
 
-results: dict[int, pd.DataFrame] = {}
-result_model: int
+results_by_method: dict[tuple[int, int], pd.DataFrame] = {}
 model_year_tables: list[pd.DataFrame]
-for result_model, model_year_tables in yearly_factors.items():
+for result_key, model_year_tables in yearly_factors.items():
+    result_model, _ = result_key
     formal_columns: list[str] = [
         'date', 'rf', *factor_return_columns(result_model)
     ]
@@ -1869,7 +2006,7 @@ for result_model, model_year_tables in yearly_factors.items():
     combined_factors = pd.concat(
         [table.loc[:, formal_columns] for table in model_year_tables], ignore_index=True
     ).sort_values('date', ignore_index=True)
-    results[result_model] = combined_factors
+    results_by_method[result_key] = combined_factors
     trace_year_factors: pd.DataFrame = model_year_tables[0]
     annual_factors: pd.DataFrame
     for annual_factors in model_year_tables:
@@ -1877,7 +2014,7 @@ for result_model, model_year_tables in yearly_factors.items():
             trace_year_factors = annual_factors
             break
 
-    result_model_name: str = TRACE_MODEL_NAMES[result_model]
+    result_model_name: str = RESULT_NAMES[result_key]
     show_stage(
         f'{result_model_name}分年拼接',
         before=trace_year_factors,
@@ -1897,6 +2034,9 @@ for result_model, model_year_tables in yearly_factors.items():
     exact_factors = combined_factors.loc[combined_factors['date'].eq(trace_date)]
     print(f'\n{trace_date.date()} 的最终{result_model_name}，收益为小数')
     print(exact_factors.to_string(index=False, na_rep='—'))
+
+# 保留原先查看三因子和 2×3 五因子的入口。
+results = {3: results_by_method[(3, 0)], 5: results_by_method[(5, 1)]}
 
 
 # %% 09. 查看指定交易日各组及追踪股票的组合收益
@@ -1933,10 +2073,17 @@ def label_group_preview(table: pd.DataFrame) -> pd.DataFrame:
 
 
 group_preview_table: pd.DataFrame = pd.DataFrame()
+binary_group_preview: pd.DataFrame = pd.DataFrame()  # 两套权重的 2×2 组合明细。
+joint_group_preview: pd.DataFrame = pd.DataFrame()  # 两套权重的 16 组组合明细。
 if group_preview_parts:
-    observed_groups: pd.DataFrame = pd.concat(
+    observed_all_groups: pd.DataFrame = pd.concat(
         group_preview_parts, ignore_index=True
     )
+    observed_groups = observed_all_groups.loc[
+        observed_all_groups['portfolio_type'].isin([0, 1]),
+        ['date', 'weight_method', 'signal', 'size_group', 'feature_group',
+         'n_stocks', 'sum_weight', 'portfolio_return'],
+    ]
     group_keys: list[str] = [
         'weight_method', 'signal', 'size_group', 'feature_group'
     ]
@@ -1970,6 +2117,52 @@ if group_preview_parts:
     with pd.option_context('display.unicode.east_asian_width', True):
         print(group_preview_table.to_string(index=False, na_rep='—'))
 
+    # 补齐二分法的理论格数。股票数与权重无观察时为零，组合收益仍为空。
+    group_stats = ['n_stocks', 'sum_weight', 'portfolio_return']
+    binary_grid = pd.MultiIndex.from_product(
+        [list(WEIGHTS), FIVE_FACTOR_FEATURES, ['S', 'B'], ['L', 'H']],
+        names=group_keys,
+    )
+    binary_group_preview = (
+        observed_all_groups.loc[observed_all_groups['portfolio_type'].eq(2)]
+        .set_index(group_keys)[group_stats].reindex(binary_grid).reset_index()
+    )
+    joint_keys = ['weight_method', *JOINT_GROUP_COLUMNS]
+    joint_grid = pd.MultiIndex.from_product(
+        [list(WEIGHTS), ['S', 'B'], ['L', 'H'], ['L', 'H'], ['L', 'H']],
+        names=joint_keys,
+    )
+    joint_group_preview = (
+        observed_all_groups.loc[observed_all_groups['portfolio_type'].eq(3)]
+        .set_index(joint_keys)[group_stats].reindex(joint_grid).reset_index()
+    )
+    for group_preview in (binary_group_preview, joint_group_preview):
+        group_preview.insert(0, 'date', trace_date)
+        group_preview['n_stocks'] = group_preview['n_stocks'].fillna(0).astype(int)
+        group_preview['sum_weight'] = group_preview['sum_weight'].fillna(0)
+    binary_group_preview = label_group_preview(binary_group_preview)
+    joint_group_preview['weight_method'] = joint_group_preview['weight_method'].map(
+        TRACE_WEIGHT_NAMES
+    )
+    joint_group_preview['size_group'] = joint_group_preview['size_group'].map({
+        'S': '小盘', 'B': '大盘',
+    })
+    for group_column in JOINT_GROUP_COLUMNS[1:]:
+        joint_group_preview[group_column] = joint_group_preview[group_column].map({
+            'L': '低', 'H': '高',
+        })
+    joint_group_preview = joint_group_preview.rename(columns={
+        'date': '交易日', 'weight_method': '加权', 'size_group': '规模组',
+        'bm5_group_2': '账面市值比组', 'op_group_2': '盈利能力组',
+        'inv_group_2': '投资组', 'n_stocks': '股票数', 'sum_weight': '权重合计',
+        'portfolio_return': '组合收益率（小数）',
+    })
+    with pd.option_context('display.unicode.east_asian_width', True):
+        print(f'\n{trace_date.date()} 五因子（2×2）的全部组合格')
+        print(binary_group_preview.to_string(index=False, na_rep='—'))
+        print(f'\n{trace_date.date()} 五因子（2×2×2×2）的全部组合格')
+        print(joint_group_preview.to_string(index=False, na_rep='—'))
+
 if trace_stock_code is not None:
     print(f'\n{trace_date.date()} 股票 {trace_stock_code:06d} 的对应组合')
     if stock_group_preview_parts:
@@ -1987,7 +2180,7 @@ if trace_stock_code is not None:
 
 # %% 10. 按交易日及区间对照国泰安公布的日度因子
 def comparison_metrics(
-    comparison_tables: dict[int, pd.DataFrame],
+    comparison_tables: dict[tuple[int, int], pd.DataFrame],
     start: pd.Timestamp,
     end: pd.Timestamp,
 ) -> pd.DataFrame:
@@ -1997,7 +2190,7 @@ def comparison_metrics(
     comparison_table: pd.DataFrame
     factor_name: str
     weight_method: int
-    for model, comparison_table in comparison_tables.items():
+    for (model, method), comparison_table in comparison_tables.items():
         selected_dates: pd.DataFrame = comparison_table.loc[
             comparison_table['date'].between(start, end)
         ]
@@ -2012,9 +2205,13 @@ def comparison_metrics(
                 difference: pd.Series = selected_dates[f'{factor_column}_bps']
                 metric_rows.append({
                     '模型': TRACE_MODEL_NAMES[model],
+                    '组合方式': FIVE_FACTOR_METHODS.get(method, '2×3'),
                     '因子': FACTOR_NAMES[factor_name],
                     '加权': TRACE_WEIGHT_NAMES[weight_method],
-                    '交易日数': int(difference.count()),
+                    '配对交易日': int(difference.count()),
+                    '官方有效日数': int(reference.notna().sum()),
+                    '官方有值自算缺失日数': int((reference.notna() & calculated.isna()).sum()),
+                    '自算有值官方缺失日数': int((calculated.notna() & reference.isna()).sum()),
                     '相关系数': calculated.corr(reference),
                     '均方根误差（基点）': np.sqrt(difference.pow(2).mean()),
                     '平均绝对误差（基点）': difference.abs().mean(),
@@ -2023,15 +2220,18 @@ def comparison_metrics(
     return pd.DataFrame(metric_rows)
 
 
-factor_comparison_tables: dict[int, pd.DataFrame] = {}
-comparison_model: int
+factor_comparison_tables: dict[tuple[int, int], pd.DataFrame] = {}
 daily_factor_table: pd.DataFrame
-for comparison_model, daily_factor_table in results.items():
-    official_factor_table: pd.DataFrame = official[comparison_model]
+for comparison_key, daily_factor_table in results_by_method.items():
+    comparison_model, comparison_method = comparison_key
+    official_factor_table: pd.DataFrame = official[comparison_key]
+    official_sample: pd.DataFrame = official_factor_table.loc[
+        official_factor_table['date'].between(sample_start, sample_end)
+    ]
     matched_factors: pd.DataFrame = daily_factor_table.merge(
-        official_factor_table,
+        official_sample,
         on='date',
-        how='left',
+        how='outer',
         suffixes=('_calc', '_official'),
         validate='one_to_one',
     )
@@ -2042,9 +2242,10 @@ for comparison_model, daily_factor_table in results.items():
             matched_factors[f'{compared_column}_calc']
             - matched_factors[f'{compared_column}_official']
         ) * 10_000  # 复算减官方，收益小数转为基点。
-    factor_comparison_tables[comparison_model] = matched_factors
+    factor_comparison_tables[comparison_key] = matched_factors
 
-    sample_factor: str = compared_columns[0]
+    sample_factor: str = 'SMB1' if comparison_method in (2, 3) else 'RiskPremium1'
+    sample_factor_name: str = FACTOR_NAMES[sample_factor[:-1]]
     reference_sample_columns: list[str] = [
         'date',
         f'{sample_factor}_calc',
@@ -2052,14 +2253,14 @@ for comparison_model, daily_factor_table in results.items():
         f'{sample_factor}_bps',
     ]
     show_stage(
-        f'{TRACE_MODEL_NAMES[comparison_model]}对照发布值',
+        f'{RESULT_NAMES[comparison_key]}对照发布值',
         before=daily_factor_table,
         after=matched_factors,
-        keys='交易日 date，一对一左连接。',
+        keys='匹配同一市场、因子模型和组合类型，按交易日 date 一对一外连接。',
         reasons=(
-            f'发布表有 {len(official_factor_table):,} 行、'
-            f'{official_factor_table.shape[1]} 列。保留所有复算交易日，'
-            '缺少发布值时保留缺失。样例以流通市值加权的市场风险溢价'
+            f'所选区间发布表有 {len(official_sample):,} 行、'
+            f'{official_sample.shape[1]} 列。保留两边出现的交易日，'
+            f'任一方缺值时保留缺失。样例以流通市值加权的{sample_factor_name}'
             '展示复算值、官方值和基点差值。'
         ),
         before_rows=nearby_date_rows(
