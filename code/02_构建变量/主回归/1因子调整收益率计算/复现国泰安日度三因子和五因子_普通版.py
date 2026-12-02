@@ -160,6 +160,24 @@ def load_share_structure(input_dir):
     return shares.dropna(subset=['date']).sort_values('date', kind='stable') # 删除日期缺失值并排序
 
 
+def load_public_offerings(input_dir):
+    """公开增发新股上市日与预案公告日不同，上市首日改用前收盘价计算收益。"""
+    paths = sorted((input_dir / '专题研究系列-事件研究').glob('*/ER_PublicOffering.csv'))
+    if len(paths) != 1:
+        raise ValueError(f'公开增发事件表应有一份，实际找到 {len(paths)} 份')
+    events = pd.read_csv(
+        paths[0],
+        usecols=['Symbol', 'DeclareDate', 'ListedDate'],
+        parse_dates=['DeclareDate', 'ListedDate'],
+    ).dropna(subset=['Symbol', 'ListedDate'])
+    events['Stkcd'] = events['Symbol'].astype('int32')
+    # 预案公告早于上市日的记录才是新股上市；同日公告的多为存量发行。
+    listed_after_declaration = events['DeclareDate'].lt(events['ListedDate'])
+    return events.loc[listed_after_declaration].drop_duplicates(['Stkcd', 'ListedDate'])[
+        ['Stkcd', 'ListedDate']
+    ]
+
+
 def mark_financials(rows, industry):
     """用相应日期生效的行业记录判断金融股，匹配不到时按当前复现规则保留。"""
     matches = []
@@ -182,10 +200,13 @@ def mark_financials(rows, industry):
     return financial | finance_after_restructuring
 
 
-def read_daily_years(input_dir, end_year, trading_days, shares, companies):
+def read_daily_years(input_dir, end_year, trading_days, shares, companies, public_offerings):
     """按原始下载分卷读取。保留停牌填充行供月底和市场权重计算。"""
     directory = input_dir / '个股日度收益率（升级测试）1995-01-01至2026'
-    columns = ['Stkcd', 'Trddt', 'Markettype', 'Filling', 'Dretwd', 'Clsprc', *CAP_COLUMNS]
+    columns = [
+        'Stkcd', 'Trddt', 'Markettype', 'Filling', 'Dretwd', 'Clsprc', 'PreClosePrice',
+        *CAP_COLUMNS,
+    ]
     types = {'Stkcd': 'int32', 'Markettype': 'int16', 'Filling': 'int8'}
     flags = shares[['Stkcd', 'date', 'has_b_shares', 'cross_listed']]# 提取股本结构标记
     for folder in sorted(directory.iterdir()):# 遍历目录下的直接子项、将这些路径排序，每次取出一个路径进行处理
@@ -226,7 +247,16 @@ def read_daily_years(input_dir, end_year, trading_days, shares, companies):
             daily_quotes['offer_return'] = daily_quotes['Dretwd'].where(
                 ~listed_today, daily_quotes['Clsprc'].div(issue_price) - 1
             )# 分情况计算收益率
-            daily_quotes = daily_quotes.drop(columns=[*CAP_COLUMNS, 'has_b_shares'])
+            # 公开增发上市首日按前一交易日收盘价计算收益，与国泰安日收益率的处理一致。
+            offering_listed_today = pd.MultiIndex.from_frame(
+                daily_quotes[['Stkcd', 'date']]
+            ).isin(
+                pd.MultiIndex.from_frame(public_offerings[['Stkcd', 'ListedDate']])
+            )
+            daily_quotes['offer_return'] = daily_quotes['offer_return'].where(
+                ~offering_listed_today,
+                daily_quotes['Clsprc'].div(daily_quotes['PreClosePrice']) - 1,
+            )
             yield int(year), daily_quotes # yield：返回当前一批结果，暂时暂停函数，之后还可以从暂停的位置继续执行，返回的是一个包含两个元素的元组；
 
 
@@ -539,6 +569,7 @@ def calculate_factors(input_dir, rate_file, start, end):
     financials = load_financials(input_dir)
     shares = load_share_structure(input_dir)
     industry = load_industry(input_dir)
+    public_offerings = load_public_offerings(input_dir)
     companies = pd.read_csv( # 读取公司文件
         input_path(input_dir, 'TRD_Co.csv'), usecols=['Stkcd', 'Listdt', 'Ipoprc'],
         dtype={'Stkcd': 'int32'}, parse_dates=['Listdt'],
@@ -549,7 +580,7 @@ def calculate_factors(input_dir, rate_file, start, end):
     last_december_trades = previous_december = None # 截至上一年十二月末的最近实际交易记录和上一年十二月末的股票行情数据
     covered_trade_dates = pd.DatetimeIndex([])# 创建一个空的日期索引，用于记录后续已经覆盖的交易日，最终检查因子计算是否遗漏交易日
     for quote_year, daily_quotes in read_daily_years(
-        input_dir, end.year, trading_day_numbers.index, shares, companies
+        input_dir, end.year, trading_day_numbers.index, shares, companies, public_offerings
     ):
         december_end = month_ends.get((quote_year, 12), pd.NaT) # 获取当年12月最后一个交易日
         december_quotes = daily_quotes.loc[daily_quotes['date'].eq(december_end)]

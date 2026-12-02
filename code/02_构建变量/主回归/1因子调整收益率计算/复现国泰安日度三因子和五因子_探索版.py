@@ -716,6 +716,35 @@ show_stage(
 del company_source
 
 
+# 读取并整理公开增发事件。新股上市日与预案公告日不同，上市首日要用前收盘价计算收益。
+offering_paths: list[Path] = sorted(
+    (input_dir / '专题研究系列-事件研究').glob('*/ER_PublicOffering.csv')
+)
+if len(offering_paths) != 1:
+    raise ValueError(f'公开增发事件表应有一份，实际找到 {len(offering_paths)} 份')
+offering_source: pd.DataFrame = pd.read_csv(
+    offering_paths[0],
+    usecols=['Symbol', 'DeclareDate', 'ListedDate'],
+    parse_dates=['DeclareDate', 'ListedDate'],
+).dropna(subset=['Symbol', 'ListedDate'])
+offering_source['Stkcd'] = offering_source['Symbol'].astype('int32')
+offerings: pd.DataFrame = offering_source.loc[
+    offering_source['DeclareDate'].lt(offering_source['ListedDate'])
+].drop_duplicates(['Stkcd', 'ListedDate'])[['Stkcd', 'ListedDate']]
+show_stage(
+    '公开增发事件 ER_PublicOffering.csv',
+    before=offering_source,
+    after=offerings,
+    keys='证券代码 Symbol 和上市日期 ListedDate，映射为 Stkcd 和上市日。',
+    reasons=(
+        '只保留预案公告日早于上市日的新股上市事件，上市首日按前收盘价重算收益。'
+    ),
+    before_rows=stock_rows(offering_source, trace_stock_code, column='Symbol'),
+    after_rows=offerings.loc[offerings['Stkcd'].eq(trace_stock_code)].head(PREVIEW_ROWS),
+)
+del offering_source
+
+
 # %% 05. 行情清理与六月换组
 def stock_sample(
     table: pd.DataFrame, stock_code: int | None
@@ -780,6 +809,7 @@ def read_daily_years(
     trading_days: pd.DatetimeIndex,
     share_structure: pd.DataFrame,
     listed_companies: pd.DataFrame,
+    public_offerings: pd.DataFrame,
     preview_day: pd.Timestamp,
     stock_code: int | None,
     preview_entries: list[PreviewEntry],
@@ -790,7 +820,7 @@ def read_daily_years(
     )
     quote_columns: list[str] = [
         'Stkcd', 'Trddt', 'Markettype', 'Filling', 'Dretwd', 'Clsprc',
-        *CAP_COLUMNS,
+        'PreClosePrice', *CAP_COLUMNS,
     ]
     quote_dtypes: dict[str, str] = {
         'Stkcd': 'int32', 'Markettype': 'int16', 'Filling': 'int8',
@@ -921,6 +951,16 @@ def read_daily_years(
             daily_quotes['offer_return'] = daily_quotes['Dretwd'].where(
                 ~listed_today, daily_quotes['Clsprc'].div(issue_price) - 1
             )  # 上市当日发行价为正时，改用收盘价 ÷ 发行价 − 1。
+            # 公开增发上市首日改用前一交易日收盘价，与国泰安日收益率保持一致。
+            offering_listed_today: pd.Series = pd.MultiIndex.from_frame(
+                daily_quotes[['Stkcd', 'date']]
+            ).isin(
+                pd.MultiIndex.from_frame(public_offerings[['Stkcd', 'ListedDate']])
+            )
+            daily_quotes['offer_return'] = daily_quotes['offer_return'].where(
+                ~offering_listed_today,
+                daily_quotes['Clsprc'].div(daily_quotes['PreClosePrice']) - 1,
+            )
             if is_preview_year:
                 cleaned_day_quotes: pd.DataFrame = daily_quotes.loc[
                     daily_quotes['date'].eq(preview_day)
@@ -1789,7 +1829,7 @@ quote_year: int
 daily_quotes: pd.DataFrame
 for quote_year, daily_quotes in read_daily_years(
     input_dir, sample_end.year, trading_day_numbers.index, shares, companies,
-    trace_date, trace_stock_code, quote_previews,
+    offerings, trace_date, trace_stock_code, quote_previews,
 ):
     december_end: pd.Timestamp = month_ends.get((quote_year, 12), pd.NaT)
     december_quotes: pd.DataFrame = daily_quotes.loc[
