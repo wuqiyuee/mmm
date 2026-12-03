@@ -28,8 +28,7 @@ ROOT: Final[Path] = (
 )
 INPUT_DIR: Final[Path] = ROOT / 'input/CSMAR'
 RATE_FILE: Final[Path] = (
-    Path.home() / 'Desktop/课程学习/研一/研一下/FF-3/input'
-    / '金融机构人民币存贷款基准利率调整表（1952-09-15至2025-05-20）'
+    INPUT_DIR / '金融机构人民币存贷款基准利率调整表（1952-09-15至2025-05-20）'
     / 'MBK_FINRMBDEPOSITLOAND.csv'
 )
 START: Final[pd.Timestamp] = pd.Timestamp('2000-01-01')

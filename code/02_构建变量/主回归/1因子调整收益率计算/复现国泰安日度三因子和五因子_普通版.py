@@ -19,8 +19,8 @@ OUTPUT_FILES = {
     (5, 3): OUTPUT_DIR / '日度五因子_2x2x2x2.csv',
 }
 RATE_FILE = (
-    Path.home() / 'Desktop/课程学习/研一/研一下/FF-3/input'
-    / '金融机构人民币存贷款基准利率调整表（1952-09-15至2025-05-20）/MBK_FINRMBDEPOSITLOAND.csv'
+    INPUT_DIR / '金融机构人民币存贷款基准利率调整表（1952-09-15至2025-05-20）'
+    / 'MBK_FINRMBDEPOSITLOAND.csv'
 )
 START = pd.Timestamp('2000-01-01')
 END = pd.Timestamp('2026-08-19')

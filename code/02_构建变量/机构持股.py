@@ -346,6 +346,10 @@ stock_map = stock_map.merge(
     validate='many_to_one',
 )
 
+
+
+
+
 # 先找沪深 A 股候选，再核对基金名称和历史简称
 holdings_check = holdings_v1.rename(columns={'Symbol': 'Stkcd'}).merge(
     stock_map,
@@ -401,46 +405,172 @@ review_left = holdings_name_review.loc[~restore].copy()
 print('本轮补回的持仓行数', int(restore.sum()))
 print('剩余待核查行数', len(review_left))
 
-# 剩余组合按出现次数排序，同时查看涉及的报告期
-review_left.groupby(
-    ['Stkcd', 'StockName', 'ShortName'], dropna=False
-).agg(
-    行数=('rdate', 'size'),
-    最早报告期=('rdate', 'min'),
-    最晚报告期=('rdate', 'max'),
-).sort_values('行数', ascending=False).head(20)
+
 
 # %%
-# 已核实属于同一证券的名称组合
-known_names = pd.DataFrame(
-    [
-        ['001369', '双欣材料', '双欣环保'],
-        ['000975', '山金国际', '银泰黄金'],
-        ['601717', '中创智领', '郑煤机'],
-        ['002601', '龙佰集团', '龙蟒佰利'],
-    ],
-    columns=['Stkcd', 'StockName', 'ShortName'],
+# 按照上市公司基本信息变更表 生成一张日度股票名称表
+# %%
+import pandas as pd
+import csv 
+import re
+
+# 第四列是变更属性，只读取“证券简称”记录
+short_name_record = re.compile(r'^"\d{6}","[^"]*","[^"]*","证券简称",')
+
+change_path = '/Volumes/苹果资料/mmm复现数据包/input/CSMAR/上市公司基本信息变更表（1990-12-10至2026-12-31)/STK_LISTEDCOINFOCHG.csv'
+
+with open(change_path, encoding='utf-8-sig', newline='') as f:
+    columns = next(csv.reader([next(f)]))
+    rows = [
+        next(csv.reader([line], strict=True))
+        for line in f
+        if short_name_record.match(line)
+    ]
+
+assert all(len(row) == len(columns) for row in rows), '证券简称记录的列数与表头不一致'
+
+change_df = pd.DataFrame(rows, columns=columns)
+
+change_df = change_df[['Symbol', 'ImplementDate','Value_Before','Value_After']]
+
+change_df = change_df.rename(columns={
+                'Symbol': 'Stkcd',
+                'ImplementDate': 'change_date',
+                'Value_Before': 'old_name',
+                'Value_After': 'new_name'
+            })
+
+change_df = change_df.sort_values(['Stkcd', 'change_date']).reset_index(drop=True)
+# %%
+# 简称变更记录，股票代码保留前导零
+name_events = pd.DataFrame({
+    'Stkcd': change_df['Stkcd'].astype('string'),
+    'change_date': pd.to_datetime(change_df['change_date'], format='%Y-%m-%d'),
+    'stock_name': change_df['new_name'],
+})
+assert not name_events.duplicated(['Stkcd', 'change_date']).any(), '同一股票同日有多条变更'
+
+daily_path = (
+    '/Volumes/苹果资料/mmm复现数据包/中间结果/01_清洗后样本/'
+    '完整个股交易日面板索引_td.csv'
 )
-known_names['name_ok'] = True  # 是否属于已核实的名称组合
-
-# 给剩余待核查持仓匹配上述对应关系
-rename_check = review_left.merge(
-    known_names,
-    how='left',
-    on=['Stkcd', 'StockName', 'ShortName'],
-    validate='many_to_one',
+stock_days = pd.read_csv(
+    daily_path,
+    usecols=['Stkcd', 'Trddt'],
+    dtype={'Stkcd': 'string'},
+    parse_dates=['Trddt'],
+    date_format='%Y-%m-%d',
 )
 
-restore_name = rename_check.pop('name_ok').eq(True)  # 本轮补回标记
+# 两张表都按日期排序，再在同一股票内匹配最近一次已实施的变更
+daily_name = pd.merge_asof(
+    stock_days.sort_values('Trddt'),
+    name_events.sort_values('change_date'),
+    by='Stkcd',
+    left_on='Trddt',
+    right_on='change_date',
+    direction='backward',
+    allow_exact_matches=True,
+).drop(columns='change_date')
 
-# 在上轮结果基础上继续补回
-holdings_v2_more = pd.concat(
-    [holdings_v2_next, rename_check.loc[restore_name]],
-    ignore_index=True,
+# %%
+# 只保留已经实施的简称
+stkcd_names = change_df.melt(
+                    id_vars='Stkcd',
+                    value_vars=['new_name', 'old_name'],
+                    value_name='stkcd_name',)
+
+stkcd_names = stkcd_names.loc[
+    stkcd_names['stkcd_name'].fillna('').str.strip().ne(''),
+    ['Stkcd', 'stkcd_name'],
+].drop_duplicates(ignore_index=True)
+
+
+# %%
+# 用统一格式生成「股票代码 → 历年简称集合」
+aliases = stkcd_names.assign(
+    name_key=clean_name(stkcd_names['stkcd_name'])
 )
-review_left_more = rename_check.loc[~restore_name].copy()
+names_by_code = (
+    aliases.loc[aliases['name_key'].ne('')]
+    .groupby('Stkcd')['name_key']
+    .agg(set)
+    .to_dict()
+)
 
-print('本轮补回行数', int(restore_name.sum()))
-print('累计保留行数', len(holdings_v2_more))
-print('剩余待核查行数', len(review_left_more))
+# 标记基金披露名是否为同代码曾用过的简称
+name_review = review_left_daily.copy()
+fund_name_key = clean_name(name_review['StockName'])
+
+name_review['known_name'] = [
+    name in names_by_code.get(code, ())
+    for code, name in zip(name_review['Stkcd'], fund_name_key)
+]
+
+print('命中同代码历史简称的行数', name_review['known_name'].sum())
+# %%
+# 从同一张变更表中读取「公司全称」记录
+full_name_record = re.compile(r'^"\d{6}","[^"]*","[^"]*","公司全称",')
+with open(change_path, encoding='utf-8-sig', newline='') as f:
+    header = next(csv.reader([next(f)]))
+    full_name_rows = [
+        next(csv.reader([line], strict=True))
+        for line in f
+        if full_name_record.match(line)
+    ]
+
+full_names = pd.DataFrame(full_name_rows, columns=header)[
+    ['Symbol', 'SecurityID', 'ImplementDate', 'Value_After']
+].rename(columns={
+    'Symbol': 'Stkcd',
+    'ImplementDate': 'valid_from',
+    'Value_After': 'full_name',
+})
+
+# 全称自实施日起生效，到下一次全称变更日为止
+full_names['valid_from'] = pd.to_datetime(full_names['valid_from'])
+full_names = full_names.sort_values(['Stkcd', 'SecurityID', 'valid_from'])
+full_names['valid_to'] = full_names.groupby(
+    ['Stkcd', 'SecurityID']
+)['valid_from'].shift(-1)
+full_names['full_name_key'] = clean_name(full_names['full_name'])
+
+# 只取简称未命中的持仓。行号用于把核对结果标回原行
+full_name_review = name_review.loc[~name_review['known_name']].reset_index(drop=True)
+full_name_review['holding_row'] = full_name_review.index
+full_name_review['fund_name_key'] = clean_name(full_name_review['StockName'])
+full_name_review['window_end'] = full_name_review['DeclareDate'].where(
+    full_name_review['DeclareDate'].ge(full_name_review['rdate']),
+    full_name_review['rdate'],
+)
+
+pairs = full_name_review[
+    ['holding_row', 'Stkcd', 'fund_name_key', 'rdate', 'window_end']
+].merge(full_names, on='Stkcd', how='inner')
+
+# 全称有效期须与报告期末至公告日的窗口重叠
+valid = pairs['valid_from'].le(pairs['window_end']) & (
+    pairs['valid_to'].isna() | pairs['rdate'].lt(pairs['valid_to'])
+)
+fund_key = pairs['fund_name_key']
+exact = valid & fund_key.ne('') & fund_key.eq(pairs['full_name_key'])
+
+# 去掉全称末尾的公司后缀及紧邻的括号内容，只用于找候选
+name_stem = pairs['full_name_key'].str.replace(
+    r'(?:\([^()]+\))?(?:股份有限公司|有限责任公司|有限公司)$',
+    '',
+    regex=True,
+)
+shortened = valid & ~exact & fund_key.ne('') & fund_key.eq(name_stem)
+
+full_name_review['full_name_ok'] = full_name_review['holding_row'].isin(
+    pairs.loc[exact, 'holding_row']
+)
+full_name_review['short_name_candidate'] = (
+    ~full_name_review['full_name_ok']
+    & full_name_review['holding_row'].isin(pairs.loc[shortened, 'holding_row'])
+)
+
+print('全称精确命中', full_name_review['full_name_ok'].sum())
+print('省略全称尾部的候选', full_name_review['short_name_candidate'].sum())
 # %%
