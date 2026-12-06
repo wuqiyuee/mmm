@@ -1,10 +1,12 @@
-"""按被提示公司和起始交易日构造表 2 的三因子、五因子调整收益。
+"""按被提示公司和起始交易日构造表 2、图 2 的三因子和五因子调整收益。
 
-对每个起点用事前历史估计因子暴露。输出两日和十一日的复合
-收益之差、每日异常收益之和，以及缩尾值和缺失诊断。
+对每个起点用事前历史估计因子暴露。两窗模式保存表 2 的两日和十一日
+调整收益及诊断。50 窗模式保存图 2 的两日至五十一日缩尾买入持有异常收益。
 """
 
+import gzip
 from pathlib import Path
+from tempfile import TemporaryFile
 
 import numpy as np
 import pandas as pd
@@ -13,10 +15,28 @@ import pandas as pd
 # 1. 文件路径及估计窗口
 ROOT = Path(__file__).resolve().parents[4]
 SAMPLE_DIR = ROOT / "中间结果/01_清洗后样本"
-FACTOR_DIR = (
-    ROOT / "中间结果/02_变量构造结果/因子调整收益率/基础样本自算日度因子"
+RESULT_DIR = ROOT / "中间结果/02_变量构造结果/因子调整收益率"
+FACTOR_SOURCE = "国泰安"  # 可选“自算”或“国泰安”。
+OUTPUT_MODE = "两窗"  # 改为“50窗”时输出图 2 的全部窗口。
+FACTOR_DIR = RESULT_DIR / "基础样本自算日度因子"
+OUTPUT = RESULT_DIR / "基础样本三因子和五因子调整收益_两日和十一日.csv"
+OFFICIAL_OUTPUT = RESULT_DIR / "国泰安官方三因子和五因子调整收益_两日和十一日.csv"
+FULL_OUTPUT = RESULT_DIR / "基础样本三因子和五因子调整收益_50窗.csv.gz"
+OFFICIAL_FULL_OUTPUT = RESULT_DIR / "国泰安官方三因子和五因子调整收益_50窗.csv.gz"
+
+CSMAR_DIR = ROOT / "input/CSMAR"
+OFFICIAL_FACTOR_FILES = {
+    "ff3": (
+        CSMAR_DIR / "三因子模型指标(日)(1990-12-19至2026-11-16)" / "STK_MKT_THRFACDAY.csv"
+    ),
+    "ff5": (
+        CSMAR_DIR / "五因子模型指标(日)(1994-01-03至2026-11-16)" / "STK_MKT_FIVEFACDAY.csv"
+    ),
+}
+RATE_FILE = (
+    CSMAR_DIR / "金融机构人民币存贷款基准利率调整表（1952-09-15至2025-05-20）"
+    / "MBK_FINRMBDEPOSITLOAND.csv"
 )
-OUTPUT = FACTOR_DIR.parent / "基础样本三因子和五因子调整收益_两日和十一日.csv"
 
 START_DATE = "2005-01-01"
 END_DATE = "2025-12-31"
@@ -24,6 +44,7 @@ EST_FIRST = 250  # 估计期从起点前第 250 个交易日开始。
 EST_LAST = 21  # 截至起点前第 21 个交易日，含该日。
 MIN_OBS = 120  # 两个模型各自要求的最低有效交易日数。
 HORIZONS = (1, 10)  # 窗口包含起点，共 2 日和 11 日。
+FULL_HORIZONS = tuple(range(1, 51))  # 图 2 的终点 t+1 至 t+50。
 
 # 后缀 1 对应流通市值加权，五因子表采用 2×3 分组。
 MODEL_FILES = {
@@ -111,19 +132,20 @@ def fit_exposures(hist_td, stock_ret, factors, start_td):
 
 
 # 4. 固定事前系数，预测窗口日收益并计算两种调整收益
-def calculate_stock(stock, model_factors, td_origin, first_start, last_start):
+def calculate_stock(stock, model_factors, td_origin, first_start, last_start, *, full_windows=False):
     stock = stock.sort_values("td").set_index("td", verify_integrity=True)
     starts = stock.loc[first_start:last_start]
     if starts.empty:
         return None
 
     start_td = starts.index.to_numpy()
-    window_td = start_td[:, None] + np.arange(max(HORIZONS) + 1)
+    horizons = FULL_HORIZONS if full_windows else HORIZONS
+    window_td = start_td[:, None] + np.arange(max(horizons) + 1)
     # 合格填充日沿用原收益，不合格或缺失日期保留空值。
     actual = stock["raw_ret_t"].reindex(window_td.ravel()).to_numpy()
     actual = actual.reshape(window_td.shape)
 
-    # 先与项目已有的原始窗口收益核对，包含缺失位置。
+    # 两种模式都与项目已有的两日、十一日原始收益核对，包含缺失位置。
     for h, old_col in zip(HORIZONS, RAW_WINDOWS):
         actual_compound = np.prod(1 + actual[:, :h + 1], axis=1) - 1
         if not np.allclose(
@@ -136,15 +158,17 @@ def calculate_stock(stock, model_factors, td_origin, first_start, last_start):
     result = starts[["Stkcd", "Filling"]].reset_index()
     hist = stock.loc[stock["Filling"].eq(0)]
     hist_td = hist.index.to_numpy()
+    if full_windows:
+        # 每列对应从起点累计到当天的实际复利乘积与收益完整性。
+        actual_growth = np.cumprod(1 + actual, axis=1)
+        actual_complete = np.logical_and.accumulate(np.isfinite(actual), axis=1)
+        full_returns = {}  # 先按列收集长窗结果，一次构造收益表。
 
     for model, factors in model_factors.items():
         beta, nobs, fit_status = fit_exposures(
             hist_td, hist["raw_ret_t"].to_numpy(),
             factors[hist_td - td_origin], start_td,
         )
-        result[f"{model}_nobs"] = nobs
-        result[f"{model}_fit_status"] = fit_status
-
         # 正常日收益 = 无风险利率 + 截距 + 各因子收益乘以对应斜率。
         # beta 的截距以百分点计，括号内的结果除以 100 恢复小数。
         event_factors = factors[window_td - td_origin]
@@ -152,6 +176,28 @@ def calculate_stock(stock, model_factors, td_origin, first_start, last_start):
             "ik,ihk->ih", beta[:, 1:], 100 * event_factors[:, :, 1:]
         )
         expected = event_factors[:, :, 0] + (beta[:, 0, None] + factor_contribution) / 100
+
+        if full_windows:
+            # 某日缺值或预测收益不大于 −100% 时，复利窗口从该日开始无效。
+            predictable = (
+                np.isfinite(event_factors).all(axis=2)
+                & np.isfinite(expected)
+                & (expected > -1)
+            )
+            expected_complete = np.logical_and.accumulate(predictable, axis=1)
+            with np.errstate(over="ignore", invalid="ignore"):
+                bhar = actual_growth - np.cumprod(1 + expected, axis=1)
+            valid = (
+                (fit_status == 0)[:, None] & actual_complete & expected_complete
+                & np.isfinite(bhar)
+            )# 判断哪些 BHAR 可以保留
+            bhar[~valid] = np.nan
+            for h in FULL_HORIZONS:
+                full_returns[f"{model}_bhar_t{h}"] = bhar[:, h] # 提取50个 BHAR 窗口
+            continue
+
+        result[f"{model}_nobs"] = nobs # 区分两种输出模式
+        result[f"{model}_fit_status"] = fit_status
 
         for h in HORIZONS:
             realized = actual[:, :h + 1]
@@ -178,13 +224,154 @@ def calculate_stock(stock, model_factors, td_origin, first_start, last_start):
                 + 4 * (valid & ~compound_ok).astype("uint8")
             )
 
+    if full_windows:
+        return pd.concat([result, pd.DataFrame(full_returns)], axis=1)
     return result
 
 
-# 5. 按起点截取样本，逐股计算，在基准筛样前缩尾并保存
+# 5. 按交易日历对齐国泰安发布因子和项目日度无风险利率
+def load_official_factors(calendar, first_td, last_td):
+    """因子数组按完整交易日历排列，校验计算所需日期的有效值。"""
+    rates = pd.read_csv(
+        RATE_FILE, usecols=["ChangeDate", "LumpFixed3Month"], parse_dates=["ChangeDate"],
+    )
+    rates = rates.loc[rates["ChangeDate"].le("2015-10-24")].sort_values("ChangeDate")
+    if rates["ChangeDate"].duplicated().any():
+        raise ValueError("三个月定存基准利率的生效日期重复。")
+
+    # 沿用自算因子的利率截点，匹配最近生效的年利率并按 365 天复利折成日利率。
+    annual_rate = pd.merge_asof(
+        calendar[["Trddt"]], rates, left_on="Trddt", right_on="ChangeDate",
+    )["LumpFixed3Month"].to_numpy(dtype="float64")
+    daily_rf = np.expm1(np.log1p(annual_rate / 100) / 365)
+
+    model_factors = {}
+    for model, (_, columns) in MODEL_FILES.items():
+        # P9714 为沪深 A 股（含创业板和科创板），五因子选 2×3 组合。
+        filters = {"MarkettypeID": "P9714"}
+        if model == "ff5":
+            filters["Portfolios"] = 1
+        factor = pd.read_csv(
+            OFFICIAL_FACTOR_FILES[model],
+            usecols=["TradingDate", *filters, *columns[1:]],
+            parse_dates=["TradingDate"],
+        )
+        for column, value in filters.items():
+            factor = factor.loc[factor[column].eq(value)]
+        factor = factor.set_index("TradingDate", verify_integrity=True)
+        if factor.index.hasnans:
+            raise ValueError(f"国泰安 {model} 因子表有缺失的交易日期。")
+
+        # 发布的 RiskPremium1 已是市场超额收益。rf 单独用于个股收益的折算。
+        aligned = calendar.join(factor[columns[1:]], on="Trddt")
+        aligned["rf"] = daily_rf
+        aligned = aligned[columns]
+        required = aligned.loc[first_td:last_td]
+        missing = ~np.isfinite(required).all(axis=1)
+        if missing.any():
+            date = calendar.at[required.index[missing][0], "Trddt"]
+            raise ValueError(f"国泰安 {model} 因子或无风险利率缺失，首个日期为 {date:%Y-%m-%d}。")
+        model_factors[model] = aligned.to_numpy(dtype="float64")
+    return model_factors
+
+
+# 6. 按基础资格匹配行情，逐股计算所选窗口
+def iter_stock_results(
+    sample, model_factors, td_origin, first_start, last_start, *,
+    first_td, last_td, full_windows,
+):
+    """按行情分块合并资格索引，依次生成每只股票的调整收益。"""
+    for quotes in read_quote_blocks(first_td, last_td):
+        first_stock, last_stock = quotes["Stkcd"].iloc[[0, -1]]
+        eligible = sample.loc[first_stock:last_stock].reset_index(drop=True)
+        panel = eligible.merge(
+            quotes, on=KEYS, how="left", validate="one_to_one", indicator=True,
+        )
+        if not panel.pop("_merge").eq("both").all():
+            raise ValueError(
+                f"股票 {first_stock:06d} 至 {last_stock:06d} 有基础资格键缺行情行。"
+            )
+
+        for _, stock in panel.groupby("Stkcd", sort=False):
+            result = calculate_stock(
+                stock, model_factors, td_origin, first_start, last_start,
+                full_windows=full_windows,
+            )
+            if result is not None:
+                yield result
+
+
+# 7. 50 窗结果按列计算全样本缩尾阈值，分批输出图 2 所需的收益
+def save_full_window_returns(results, output_path, expected_rows, dates, td_origin):
+    """磁盘缓存保留原值，用于逐列缩尾和分批生成压缩表。"""
+    if expected_rows == 0:
+        raise ValueError("指定期间没有合格的起始公司日。")
+    columns = [f"{model}_bhar_t{h}" for model in MODEL_FILES for h in FULL_HORIZONS]
+    output_columns = [f"{column}_w" for column in columns]
+    stock_codes = np.empty(expected_rows, dtype="int32")
+    start_tds = np.empty(expected_rows, dtype="int32")
+    work_dir = ROOT / "work"
+    work_dir.mkdir(exist_ok=True)
+
+    with TemporaryFile(dir=work_dir) as cache_file:
+        # 每个收益列连续存放，计算分位点时每次只读一个完整列。
+        raw_returns = np.memmap(
+            cache_file, mode="w+", dtype="float64", shape=(len(columns), expected_rows),
+        )
+        rows_written = 0
+        for stock_result in results:
+            end = rows_written + len(stock_result)
+            if end > expected_rows:
+                raise ValueError("输出的起始公司日多于基础样本索引。")
+            rows = slice(rows_written, end)
+            stock_codes[rows] = stock_result["Stkcd"].to_numpy()
+            start_tds[rows] = stock_result["td"].to_numpy()
+            raw_returns[:, rows] = stock_result[columns].to_numpy(dtype="float64").T
+            rows_written = end
+        if rows_written != expected_rows:
+            raise ValueError("输出的起始公司日与基础样本索引不一致。")
+
+        print(f"已计算 {rows_written:,} 个公司日，正在逐列计算缩尾阈值。", flush=True)
+        limits = np.array([
+            pd.Series(raw_returns[col], copy=False).quantile([0.01, 0.99]).to_numpy()
+            for col in range(len(columns))
+        ])
+
+        with output_path.open("xb", buffering=0) as compressed_file:
+            try:
+                with gzip.open(
+                    compressed_file, "wt", compresslevel=1, encoding="utf-8-sig", newline="",
+                ) as csv_file:
+                    for offset in range(0, rows_written, 25_000):
+                        rows = slice(offset, offset + 25_000)
+                        clipped = np.clip(
+                            raw_returns[:, rows], limits[:, :1], limits[:, 1:],
+                        ).T
+                        block = pd.DataFrame(clipped, columns=output_columns)
+                        codes = pd.Series(stock_codes[rows], dtype="string").str.zfill(6)
+                        block.insert(0, "StkcdRecall", codes)
+                        block.insert(1, "Trddt", dates[start_tds[rows] - td_origin])
+                        block.to_csv(csv_file, index=False, header=(offset == 0))
+            except BaseException:
+                compressed_file.close()
+                output_path.unlink(missing_ok=True)
+                raise
+
+
+# 8. 准备输入并按所选模式保存结果
 def main():
-    if OUTPUT.exists():
-        raise FileExistsError(OUTPUT)
+    if FACTOR_SOURCE not in ("自算", "国泰安"):
+        raise ValueError("因子来源请选择‘自算’或‘国泰安’。")
+    if OUTPUT_MODE not in ("两窗", "50窗"):
+        raise ValueError("输出模式请选择‘两窗’或‘50窗’。")
+    use_official = FACTOR_SOURCE == "国泰安"
+    full_windows = OUTPUT_MODE == "50窗"
+    if full_windows:
+        output_path = OFFICIAL_FULL_OUTPUT if use_official else FULL_OUTPUT
+    else:
+        output_path = OFFICIAL_OUTPUT if use_official else OUTPUT
+    if output_path.exists():
+        raise FileExistsError(output_path)
 
     calendar = pd.read_csv(
         SAMPLE_DIR / "市场交易日历_td.csv",
@@ -202,19 +389,23 @@ def main():
     if start_days.empty:
         raise ValueError("指定期间没有市场交易日。")
     first_start, last_start = int(start_days[0]), int(start_days[-1])
-    first_td, last_td = first_start - EST_FIRST, last_start + max(HORIZONS)
+    horizons = FULL_HORIZONS if full_windows else HORIZONS
+    first_td, last_td = first_start - EST_FIRST, last_start + max(horizons)
     td_origin = int(calendar.index[0])  # 市场交易日序号转为数组位置的原点。
     if first_td < td_origin or last_td > calendar.index[-1]:
         raise ValueError("交易日历没有覆盖估计期和收益窗口。")
 
-    model_factors = {}
-    for model, (filename, columns) in MODEL_FILES.items():
-        factor = pd.read_csv(
-            FACTOR_DIR / filename, usecols=["date", *columns], parse_dates=["date"],
-        ).set_index("date", verify_integrity=True)
-        model_factors[model] = (
-            calendar.join(factor, on="Trddt")[columns].to_numpy(dtype="float64")
-        )
+    if use_official:
+        model_factors = load_official_factors(calendar, first_td, last_td)
+    else:
+        model_factors = {}
+        for model, (filename, columns) in MODEL_FILES.items():
+            factor = pd.read_csv(
+                FACTOR_DIR / filename, usecols=["date", *columns], parse_dates=["date"],
+            ).set_index("date", verify_integrity=True)
+            model_factors[model] = (
+                calendar.join(factor, on="Trddt")[columns].to_numpy(dtype="float64")
+            )
 
     sample = pd.read_csv(
         SAMPLE_DIR / "基础清洗后个股日度样本索引_td.csv",
@@ -231,25 +422,17 @@ def main():
 
     expected_rows = int(sample["td"].between(first_start, last_start).sum())
     sample = sample.set_index("Stkcd", drop=False)
-    parts = []
-    for quotes in read_quote_blocks(first_td, last_td):
-        first_stock, last_stock = quotes["Stkcd"].iloc[[0, -1]]
-        eligible = sample.loc[first_stock:last_stock].reset_index(drop=True)
-        panel = eligible.merge(
-            quotes, on=KEYS, how="left", validate="one_to_one", indicator=True,
-        )
-        if not panel.pop("_merge").eq("both").all():
-            raise ValueError(
-                f"股票 {first_stock:06d} 至 {last_stock:06d} 有基础资格键缺行情行。"
-            )
+    stock_results = iter_stock_results(
+        sample, model_factors, td_origin, first_start, last_start,
+        first_td=first_td, last_td=last_td, full_windows=full_windows,
+    )
+    dates = calendar["Trddt"].to_numpy()
+    if full_windows:
+        save_full_window_returns(stock_results, output_path, expected_rows, dates, td_origin)
+        print(f"已输出 {expected_rows:,} 个公司日：{output_path}")
+        return
 
-        for _, stock in panel.groupby("Stkcd", sort=False):
-            result = calculate_stock(
-                stock, model_factors, td_origin, first_start, last_start
-            )
-            if result is not None:
-                parts.append(result)
-
+    parts = list(stock_results)
     if not parts or sum(map(len, parts)) != expected_rows:
         raise ValueError("输出的起始公司日与基础样本索引不一致。")
 
@@ -262,8 +445,7 @@ def main():
         for col in result if "_car_" in col or "_bhar_" in col
     }
 
-    dates = calendar["Trddt"].to_numpy()
-    with OUTPUT.open("x", encoding="utf-8-sig", newline="") as file:
+    with output_path.open("x", encoding="utf-8-sig", newline="") as file:
         try:
             for offset in range(0, len(result), 100_000):
                 block = result.iloc[offset:offset + 100_000].copy()
@@ -275,13 +457,13 @@ def main():
                 block.to_csv(file, index=False, header=(offset == 0))
         except BaseException:
             file.close()
-            OUTPUT.unlink(missing_ok=True)
+            output_path.unlink(missing_ok=True)
             raise
 
     for model in MODEL_FILES:
         print(f"{model} 估计状态计数")
         print(result[f"{model}_fit_status"].value_counts().sort_index())
-    print(f"已输出 {len(result):,} 个公司日：{OUTPUT}")
+    print(f"已输出 {len(result):,} 个公司日：{output_path}")
 
 
 if __name__ == "__main__":
