@@ -276,11 +276,21 @@ def load_official_factors(calendar, first_td, last_td):
 
 
 # 6. 按基础资格匹配行情，逐股计算所选窗口
+def print_progress(stage, previous, completed, total, unit):
+    """在阶段开始、跨过 5% 刻度和完成时刷新终端。"""
+    if total and (
+        completed in (0, total) or completed * 20 // total > previous * 20 // total
+    ):
+        print(f"{stage} {completed:,}/{total:,} {unit}（{completed / total:.1%}）", flush=True)
+
+
 def iter_stock_results(
     sample, model_factors, td_origin, first_start, last_start, *,
-    first_td, last_td, full_windows,
+    first_td, last_td, full_windows, expected_rows,
 ):
     """按行情分块合并资格索引，依次生成每只股票的调整收益。"""
+    processed_rows = 0
+    print_progress("计算调整收益", 0, 0, expected_rows, "公司日")
     for quotes in read_quote_blocks(first_td, last_td):
         first_stock, last_stock = quotes["Stkcd"].iloc[[0, -1]]
         eligible = sample.loc[first_stock:last_stock].reset_index(drop=True)
@@ -299,6 +309,11 @@ def iter_stock_results(
             )
             if result is not None:
                 yield result
+                previous_rows = processed_rows
+                processed_rows += len(result)
+                print_progress(
+                    "计算调整收益", previous_rows, processed_rows, expected_rows, "公司日",
+                )
 
 
 # 7. 50 窗结果按列计算全样本缩尾阈值，分批输出图 2 所需的收益
@@ -331,12 +346,14 @@ def save_full_window_returns(results, output_path, expected_rows, dates, td_orig
         if rows_written != expected_rows:
             raise ValueError("输出的起始公司日与基础样本索引不一致。")
 
-        print(f"已计算 {rows_written:,} 个公司日，正在逐列计算缩尾阈值。", flush=True)
-        limits = np.array([
-            pd.Series(raw_returns[col], copy=False).quantile([0.01, 0.99]).to_numpy()
-            for col in range(len(columns))
-        ])
+        column_count = len(columns)
+        limits = np.empty((column_count, 2))
+        print_progress("计算缩尾阈值", 0, 0, column_count, "列")
+        for col in range(column_count):
+            limits[col] = pd.Series(raw_returns[col], copy=False).quantile([0.01, 0.99]).to_numpy()
+            print_progress("计算缩尾阈值", col, col + 1, column_count, "列")
 
+        print_progress("压缩写出", 0, 0, rows_written, "公司日")
         with output_path.open("xb", buffering=0) as compressed_file:
             try:
                 with gzip.open(
@@ -352,6 +369,9 @@ def save_full_window_returns(results, output_path, expected_rows, dates, td_orig
                         block.insert(0, "StkcdRecall", codes)
                         block.insert(1, "Trddt", dates[start_tds[rows] - td_origin])
                         block.to_csv(csv_file, index=False, header=(offset == 0))
+                        print_progress(
+                            "压缩写出", offset, offset + len(block), rows_written, "公司日",
+                        )
             except BaseException:
                 compressed_file.close()
                 output_path.unlink(missing_ok=True)
@@ -370,9 +390,13 @@ def main():
         output_path = OFFICIAL_FULL_OUTPUT if use_official else FULL_OUTPUT
     else:
         output_path = OFFICIAL_OUTPUT if use_official else OUTPUT
+
+    print(f"因子来源为{FACTOR_SOURCE}，输出模式为{OUTPUT_MODE}。", flush=True)
+    print(f"本次输出 {output_path}", flush=True)
     if output_path.exists():
         raise FileExistsError(output_path)
 
+    print("读取交易日历和日度因子。", flush=True)
     calendar = pd.read_csv(
         SAMPLE_DIR / "市场交易日历_td.csv",
         usecols=["td", "Trddt"], parse_dates=["Trddt"],
@@ -407,6 +431,7 @@ def main():
                 calendar.join(factor, on="Trddt")[columns].to_numpy(dtype="float64")
             )
 
+    print("读取基础样本索引。", flush=True)
     sample = pd.read_csv(
         SAMPLE_DIR / "基础清洗后个股日度样本索引_td.csv",
         usecols=[*KEYS, "Filling"],
@@ -425,11 +450,12 @@ def main():
     stock_results = iter_stock_results(
         sample, model_factors, td_origin, first_start, last_start,
         first_td=first_td, last_td=last_td, full_windows=full_windows,
+        expected_rows=expected_rows,
     )
     dates = calendar["Trddt"].to_numpy()
     if full_windows:
         save_full_window_returns(stock_results, output_path, expected_rows, dates, td_origin)
-        print(f"已输出 {expected_rows:,} 个公司日：{output_path}")
+        print(f"已输出 {expected_rows:,} 个公司日：{output_path}", flush=True)
         return
 
     parts = list(stock_results)
@@ -440,11 +466,15 @@ def main():
     del parts
 
     # 每个因变量在筛样前分别取 1% 和 99% 分位点。
-    limits = {
-        col: result[col].quantile([0.01, 0.99]).to_numpy()
-        for col in result if "_car_" in col or "_bhar_" in col
-    }
+    return_columns = [col for col in result if "_car_" in col or "_bhar_" in col]
+    column_count = len(return_columns)
+    limits = {}
+    print_progress("计算缩尾阈值", 0, 0, column_count, "列")
+    for index, col in enumerate(return_columns):
+        limits[col] = result[col].quantile([0.01, 0.99]).to_numpy()
+        print_progress("计算缩尾阈值", index, index + 1, column_count, "列")
 
+    print_progress("写出收益", 0, 0, expected_rows, "公司日")
     with output_path.open("x", encoding="utf-8-sig", newline="") as file:
         try:
             for offset in range(0, len(result), 100_000):
@@ -455,6 +485,9 @@ def main():
                 for col, (lower, upper) in limits.items():
                     block[f"{col}_w"] = block[col].clip(lower, upper)
                 block.to_csv(file, index=False, header=(offset == 0))
+                print_progress(
+                    "写出收益", offset, offset + len(block), expected_rows, "公司日",
+                )
         except BaseException:
             file.close()
             output_path.unlink(missing_ok=True)
@@ -463,7 +496,7 @@ def main():
     for model in MODEL_FILES:
         print(f"{model} 估计状态计数")
         print(result[f"{model}_fit_status"].value_counts().sort_index())
-    print(f"已输出 {len(result):,} 个公司日：{output_path}")
+    print(f"已输出 {len(result):,} 个公司日：{output_path}", flush=True)
 
 
 if __name__ == "__main__":
