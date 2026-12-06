@@ -1,31 +1,13 @@
-"""逐单元查看基础样本自算日度三因子和五因子的计算过程。
+"""按项目基础样本计算日度三因子和三种五因子，并展示组合诊断。"""
 
-从上往下运行。第 00 格选择区间、预览交易日和股票，第 03 格查看上年末
-与六月换组，第 04 格查看当天加权和空组，第 05 格合并全区间结果，
-第 06 格保存。重新查看第 04 格时，从第 03 格重新读取。
-"""
-
-# %% 00. 设置计算区间和预览对象
 from pathlib import Path
-from itertools import chain
 import argparse
 import re
-import sys
 
 import numpy as np
 import pandas as pd
 
-source_file = globals().get('__file__')
-running_as_script = (
-    __name__ == '__main__'
-    and source_file is not None
-    and Path(sys.argv[0]).resolve() == Path(source_file).resolve()
-)
-ROOT = (
-    Path(source_file).resolve().parents[4]
-    if running_as_script
-    else Path('/Volumes/苹果资料/mmm复现数据包')
-)
+ROOT = Path(__file__).resolve().parents[4]
 
 INPUT_DIR = ROOT / 'input/CSMAR'
 BASE_SAMPLE_FILE = ROOT / '中间结果/01_清洗后样本/基础清洗后个股日度样本索引_td.csv'
@@ -68,16 +50,7 @@ GROUP_LEVELS = {
     **{column: ('L', 'H') for column in JOINT_GROUP_COLUMNS[1:]},
 }
 
-input_dir = INPUT_DIR
-rate_file = RATE_FILE
-output_dir = OUTPUT_DIR
-sample_start = START
-sample_end = END
-preview_date = None  # 例如 '2025-07-01'。留空时查看计算区间内的首个交易日。
-preview_stock_code = None  # 例如 '000002'。留空时各阶段展示前五只股票。
 
-
-# %% 01. 定义数据读取、换组、日收益和保存函数
 def input_path(folder, filename):
     matches = sorted(folder.glob(f'*/{filename}'))
     if len(matches) != 1:
@@ -889,123 +862,37 @@ def save_results(output_dir, results, formation_counts, daily_counts, group_diag
         print(f'已保存 {path}')
 
 
-def show_stock_rows(title, table, stock_code):
-    """展示对应阶段的股票明细，保留表中的原始计算列。"""
-    rows = table.head(5) if stock_code is None else table.loc[table['Stkcd'].eq(stock_code)]
-    print(f'\n{title}')
-    print('该阶段无对应记录' if rows.empty else rows.to_string(index=False))
-
-
-# %% 02. 读取交易日历、无风险利率、基础索引和原始资料
-if running_as_script:
+def main():
     parser = build_argument_parser(__doc__)
-    parser.add_argument('--preview-date', type=pd.Timestamp, help='要追踪的交易日')
-    parser.add_argument('--preview-stock-code', help='要追踪的股票代码，例如 000002')
     args = parser.parse_args()
-    input_dir, rate_file, output_dir = args.input_dir, args.rate_file, args.output_dir
-    sample_start, sample_end = args.start, args.end
-    preview_date, preview_stock_code = args.preview_date, args.preview_stock_code
+    try:
+        validate_configuration(args.input_dir, args.rate_file, args.start, args.end)
+        check_output_paths(args.output_dir)
+    except ValueError as error:
+        parser.error(str(error))
 
-validate_configuration(input_dir, rate_file, sample_start, sample_end)
-if running_as_script:
-    check_output_paths(output_dir)
-trading_day_numbers, month_ends, risk_free_rates = prepare_calendar(
-    input_dir, rate_file, sample_start, sample_end,
-)
-trace_date = risk_free_rates.index[0] if preview_date is None else pd.Timestamp(preview_date)
-if trace_date not in risk_free_rates.index:
-    raise ValueError('预览日期须为计算区间内的开市日')
-trace_formation_year = trace_date.year - int(trace_date.month < 7)
-trace_stock = None
-if preview_stock_code is not None:
-    stock_text = str(preview_stock_code).strip()
-    if re.fullmatch(r'[0-9]{1,6}', stock_text) is None:
-        raise ValueError('预览股票代码须为一至六位数字，例如 000002')
-    trace_stock = int(stock_text)
-    print(f'追踪股票 {trace_stock:06d}')
-
-preview = {'date': trace_date, 'formation_year': trace_formation_year}
-print(f'预览 {trace_date.date()}，使用 {trace_formation_year} 年六月换组')
-print(f'当天无风险利率 {risk_free_rates.at[trace_date]:.8f}')
-
-required_dates = required_sample_dates(month_ends, risk_free_rates)
-base_sample = load_base_sample(BASE_SAMPLE_FILE, required_dates, sample_end.year)
-financials = load_financials(input_dir)
-shares = load_share_structure(input_dir)
-public_offerings = load_public_offerings(input_dir)
-companies = load_companies(input_dir)
-
-# %% 03. 查看上年末基础筛选、有效财务特征与六月换组
-daily_years = read_daily_years(
-    input_dir, sample_end.year, trading_day_numbers.index, shares, companies, public_offerings,
-)
-prepared_years = prepare_years(
-    daily_years, base_sample, month_ends, risk_free_rates, financials, shares, preview,
-)
-year_results = []
-# 顺序读取行情。到达预览换组年时先暂停，保留该年的日度计算输入。
-for formation_year_data in prepared_years:
-    if formation_year_data[0] == trace_formation_year:
-        break
-    year_results.append(calculate_year(formation_year_data, trading_day_numbers))
-else:
-    raise ValueError(f'原始行情缺少预览对应的 {trace_formation_year} 年六月换组')
-
-print('\n上年末及六月换组的逐步股票数')
-print(preview['formation_counts'].to_string(index=False))
-show_stock_rows('上年末原始行情及基础资格', preview['december_quotes'], trace_stock)
-show_stock_rows(
-    '对应财年的账面权益、营业利润和投资增长',
-    financials.loc[financials['year'].eq(trace_formation_year - 1)], trace_stock,
-)
-show_stock_rows('上年末合格股票的市值、可用财务特征与分组', preview['december_features'], trace_stock)
-show_stock_rows('六月末原始行情、基础资格与换组市值', preview['june_quotes'], trace_stock)
-show_stock_rows('两期都合格且有规模标签的换组股票', preview['labels'], trace_stock)
-
-# %% 04. 查看指定日的资格、收益、权重、组合与因子
-# 一至六月的预览日落在换组年的下一年，七至十二月落在换组当年。
-for preview_year_data in chain((formation_year_data,), prepared_years):
-    year_result = calculate_year(preview_year_data, trading_day_numbers, preview)
-    year_results.append(year_result)
-    if preview_year_data[0] == trace_date.year:
-        break
-else:
-    raise ValueError(f'原始行情缺少预览交易日 {trace_date.date()}')
-del formation_year_data, preview_year_data
-
-show_stock_rows('指定日行情、资格、当期标签及两套市值权重', preview['holding_quotes'], trace_stock)
-for half_factors, half_counts, half_groups in year_result[1]:
-    target_counts = half_counts.loc[half_counts['date'].eq(trace_date)]
-    if not target_counts.empty:
-        break
-
-print('\n指定日逐步筛选后的股票数')
-print(target_counts.set_index('date').T.to_string())
-
-target_groups = half_groups.loc[half_groups['date'].eq(trace_date)].rename(columns={
-    'method': '分组口径', 'feature': '排序特征', 'weight': '加权口径',
-    'size_group': '规模组', 'feature_group': '特征组',
-    'bm5_group_2': '价值组', 'op_group_2': '盈利组', 'inv_group_2': '投资组',
-    'formation_n': '形成期组员数', 'quote_n': '当日有行情数', 'eligible_n': '当日合格数',
-    'actual_n': '真实交易数', 'return_n': '有效收益数', 'n_stocks': '有效股票数',
-    'sum_weight': '权重合计', 'portfolio_return': '组合收益', 'empty_group': '是否空组',
-    'empty_reason': '空组原因', 'affected_factors': '涉及因子',
-})
-print('\n指定日完整组合表')
-print(target_groups.drop(columns=['date', 'formation_year']).to_string(index=False, na_rep=''))
-print(f'\n指定日空组数 {target_groups["是否空组"].sum()}')
-for key, target_factors in half_factors.items():
-    print(f'\n{OUTPUT_NAMES[key]} 中的指定日因子')
-    print(target_factors.loc[target_factors['date'].eq(trace_date)].to_string(index=False))
-
-# %% 05. 计算其余年份，合并四张因子表和三张诊断表
-results, formation_counts, daily_counts, group_diagnostics = collect_results(
-    chain(
-        year_results,
+    trading_day_numbers, month_ends, risk_free_rates = prepare_calendar(
+        args.input_dir, args.rate_file, args.start, args.end,
+    )
+    required_dates = required_sample_dates(month_ends, risk_free_rates) # 确定所需的样本日期
+    base_sample = load_base_sample(BASE_SAMPLE_FILE, required_dates, args.end.year)# 加载基础样本索引
+    financials = load_financials(args.input_dir)# 加载财务数据
+    shares = load_share_structure(args.input_dir)# 加载股本结构数据
+    public_offerings = load_public_offerings(args.input_dir)# 加载公开发行数据
+    companies = load_companies(args.input_dir)# 加载公司信息
+    daily_years = read_daily_years(
+        args.input_dir, args.end.year, trading_day_numbers.index,
+        shares, companies, public_offerings,
+    )
+    prepared_years = prepare_years(# 基础样本匹配与形成期筛选
+        daily_years, base_sample, month_ends, risk_free_rates, financials, shares,
+    )
+    results, formation_counts, daily_counts, group_diagnostics = collect_results(
         (calculate_year(year_data, trading_day_numbers) for year_data in prepared_years),
-    ),
-    risk_free_rates.index,
-)
+        risk_free_rates.index,
+    )
+    save_results(args.output_dir, results, formation_counts, daily_counts, group_diagnostics)
 
-# %% 06. 保存四张因子表和三张诊断表
-save_results(output_dir, results, formation_counts, daily_counts, group_diagnostics)
+
+if __name__ == '__main__':
+    main()

@@ -409,7 +409,7 @@ print('剩余待核查行数', len(review_left))
 
 # %%
 # 按照上市公司基本信息变更表 生成一张日度股票名称表
-# %%
+
 import pandas as pd
 import csv 
 import re
@@ -573,4 +573,152 @@ full_name_review['short_name_candidate'] = (
 
 print('全称精确命中', full_name_review['full_name_ok'].sum())
 print('省略全称尾部的候选', full_name_review['short_name_candidate'].sum())
+
 # %%
+import pandas as pd
+from pathlib import Path
+from zipfile import ZipFile
+
+# ============================================================
+# 1. 定位数据文件夹
+# ============================================================
+
+# 自动寻找项目根目录（要求项目中存在 input/CSMAR）
+current_path = Path(__file__).resolve()
+
+PROJECT_ROOT = next(
+    (
+        p for p in current_path.parents
+        if (p / "input" / "CSMAR").is_dir()
+    ),
+    None
+)
+
+if PROJECT_ROOT is None:
+    raise FileNotFoundError("未找到项目根目录，请检查文件路径。")
+
+DATA_DIR = (
+    PROJECT_ROOT
+    / "input"
+    / "CSMAR"
+    / "公司研究系列-机构投资者"
+    / "机构持股明细表"
+)
+
+print("数据文件夹：", DATA_DIR)
+
+
+# ============================================================
+# 2. 获取所有 ZIP 文件
+# ============================================================
+
+zip_files = sorted(DATA_DIR.glob("*.zip"))
+
+print(f"\n共找到 {len(zip_files)} 个压缩包：")
+
+for file in zip_files:
+    print(file.name)
+
+
+# ============================================================
+# 3. 定义读取 ZIP 内部 CSV 的函数
+# ============================================================
+
+def read_csv_from_zip(zip_file, csv_name):
+
+    encodings = ["utf-8-sig", "gb18030", "gbk"]
+
+    last_error = None
+
+    for encoding in encodings:
+
+        try:
+            with ZipFile(zip_file, "r") as zf:
+                with zf.open(csv_name) as f:
+
+                    df = pd.read_csv(
+                        f,
+                        encoding=encoding,
+                        low_memory=False
+                    )
+
+            print(
+                f"读取成功：{csv_name} | "
+                f"编码：{encoding} | "
+                f"行数：{len(df):,}"
+            )
+
+            return df
+
+        except UnicodeDecodeError as e:
+            last_error = e
+
+    raise last_error
+
+
+# ============================================================
+# 4. 遍历所有压缩包，读取内部 CSV
+# ============================================================
+
+data_list = []
+
+for zip_file in zip_files:
+
+    print(f"\n正在处理：{zip_file.name}")
+
+    with ZipFile(zip_file, "r") as zf:
+
+        # 获取压缩包内所有 CSV 文件
+        csv_files = sorted([
+            name for name in zf.namelist()
+            if name.lower().endswith(".csv")
+            and not name.startswith("__MACOSX/")
+        ])
+
+    if not csv_files:
+        print("该压缩包没有找到 CSV 文件。")
+        continue
+
+    for csv_name in csv_files:
+
+        df = read_csv_from_zip(zip_file, csv_name)
+
+        # 保留数据来源
+        df["source_zip"] = zip_file.name
+        df["source_csv"] = csv_name
+
+        data_list.append(df)
+
+
+# ============================================================
+# 5. 合并所有 CSV
+# ============================================================
+
+if not data_list:
+    raise ValueError("没有成功读取任何 CSV 文件。")
+
+institution_holdings = pd.concat(
+    data_list,
+    ignore_index=True,
+    sort=False
+)
+
+
+# ============================================================
+# 6. 查看读取结果
+# ============================================================
+
+print("\n" + "=" * 60)
+
+print("机构持股明细数据读取完成！")
+
+print("数据维度：", institution_holdings.shape)
+
+print("\n字段名称：")
+print(institution_holdings.columns.tolist())
+
+print("\n前五行数据：")
+print(institution_holdings.head())
+
+print("\n数据类型：")
+print(institution_holdings.dtypes)

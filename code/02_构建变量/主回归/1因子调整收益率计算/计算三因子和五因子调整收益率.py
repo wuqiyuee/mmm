@@ -81,10 +81,10 @@ def fit_exposures(hist_td, stock_ret, factors, start_td):
     # 用市场交易日序号定位窗口，缺日不改变起止边界。
     left = np.searchsorted(hist_td, start_td - EST_FIRST, side="left")
     right = np.searchsorted(hist_td, start_td - EST_LAST, side="right")
-    nobs = right - left
+    nobs = right - left 
     beta = np.full((len(start_td), x.shape[1]), np.nan)
 
-    rows = np.flatnonzero(nobs >= MIN_OBS)
+    rows = np.flatnonzero(nobs >= MIN_OBS)                                                                                         
     if len(rows):
         # 累计 X'X 和 X'y，两端作差得到各回归窗口的交叉积。
         xx = np.pad(
