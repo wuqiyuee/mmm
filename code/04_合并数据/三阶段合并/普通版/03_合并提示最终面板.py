@@ -5,6 +5,7 @@
 特征调整收益、干扰和盈余惊喜分组、缩尾、基准样本筛选及未来提示变量。
 参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
 用 --industry-top-n 指定6、7或8时，只合并所选行业排名口径的面板。
+用 --return-definition 选择因子收益时，生成市值90分位的表2和图2共用面板。
 CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射至下一交易日。
 """
 
@@ -14,6 +15,7 @@ import argparse
 import gc
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -30,16 +32,26 @@ FINAL_ROOT_NAME = "最终面板"
 # 本次使用的被解释变量口径。
 RETURN_DEFINITION = "self_built_labels"
 
+# 依次为输出口径名称、上游文件名或前缀、因子模型前缀（标签收益为空）。
 RETURN_SETTINGS = {
     "self_built_labels": (
         "自算标签收益",
         "DGTW特征调整收益率.csv",
+        None,
     ),
     "official_labels": (
         "官方标签收益",
         "官方标签_特征调整收益率.csv",
+        None,
     ),
+    "official_ff3": ("国泰安三因子收益", "国泰安官方", "ff3"),
+    "official_ff5": ("国泰安五因子收益", "国泰安官方", "ff5"),
+    "self_ff3": ("自算三因子收益", "基础样本", "ff3"),
+    "self_ff5": ("自算五因子收益", "基础样本", "ff5"),
 }
+RECALL_DATE_KEYS = ["StkcdRecall", "Trddt"]
+CUE_COLUMN = "quarterLag1size90plus"
+BASELINE_HORIZONS = (1, 10)  # 两日和十一日窗口共同决定基准样本。
 
 # 直接运行时，命令行参数覆盖顶部默认设置。
 if __name__ == "__main__":
@@ -52,9 +64,8 @@ if __name__ == "__main__":
         choices=tuple(RETURN_SETTINGS),
         default=RETURN_DEFINITION,
         help=(
-            "被解释变量口径："
-            "self_built_labels（自算标签收益）或"
-            "official_labels（官方标签收益）。"
+            "被解释变量口径。self_built_labels 和 official_labels 为自算和官方标签收益；"
+            "official_ff3、official_ff5、self_ff3、self_ff5 为国泰安及自算的三因子、五因子收益。"
         ),
     )
 
@@ -70,7 +81,7 @@ if __name__ == "__main__":
         "--industry-top-n",
         type=int,
         choices=SINGLE_RUN_TOP_NS,
-        help="只生成指定行业排名口径（提示公司未清洗）的最终面板。省略时批量处理原有七种口径。",
+        help="只生成指定行业排名口径的标签收益面板。因子收益使用市值90分位提示口径。",
     )
 
     cli_args = parser.parse_args()
@@ -79,11 +90,9 @@ if __name__ == "__main__":
     REGRESSION_SAMPLE_SPEC = cli_args.sample_spec
 
 if RETURN_DEFINITION not in RETURN_SETTINGS:
-    raise ValueError(
-        "被解释变量口径只能选择自算标签收益或官方标签收益。"
-    )
+    raise ValueError(f"无法识别被解释变量口径：{RETURN_DEFINITION}")
 
-RETURN_LABEL, RETURN_FILENAME = RETURN_SETTINGS[RETURN_DEFINITION]
+RETURN_LABEL, RETURN_FILE, FACTOR_MODEL = RETURN_SETTINGS[RETURN_DEFINITION]
 
 
 
@@ -96,19 +105,24 @@ def find_root() -> Path:
 
 def build_stage_paths(root: Path) -> dict:
     """列出第三阶段直接读取的正式数据文件。"""
-    return {
+    paths = {
         "TRD_Dalyr_DGTW_path": root / "中间结果/01_清洗后样本/DGTW构建用个股日度面板.csv",
         "eligibility_path": root / "中间结果/01_清洗后样本/基础清洗后个股日度样本索引_td.csv",
         "IAR_Rept_path": root / "input/CSMAR/年、中、季报基本情况文件1990-12-31至2026-06-30/IAR_Rept.csv",
         "performance_forecast_controls_path": root / "中间结果/02_变量构造结果/5公司公告事件/业绩预告快报控制变量_公告日期口径.csv",
         "other_event_controls_path": root / "中间结果/02_变量构造结果/5公司公告事件/专题研究事件控制变量_公告日期口径.csv",
         "AES_AEV_controls_path": root / "中间结果/02_变量构造结果/3分段新闻_AES_AEV/DATAGO_分段新闻_真实交易日控制变量.csv",
-        "adjusted_return_path": (
-            root
-            / "中间结果/02_变量构造结果/1DGTW特征调整收益率"
-            / RETURN_FILENAME
-        ),
     }
+    if FACTOR_MODEL is None:
+        paths["adjusted_return_path"] = (
+            root / "中间结果/02_变量构造结果/1DGTW特征调整收益率" / RETURN_FILE
+        )
+    else:
+        factor_dir = root / "中间结果/02_变量构造结果/因子调整收益率"
+        factor_filename = f"{RETURN_FILE}三因子和五因子调整收益"
+        paths["adjusted_return_path"] = factor_dir / f"{factor_filename}_两日和十一日.csv"
+        paths["factor_full_return_path"] = factor_dir / f"{factor_filename}_50窗.csv.gz"
+    return paths
 
 
 def stage_root(root: Path) -> Path:
@@ -1170,6 +1184,30 @@ def merge_adjusted_returns(
     return daily_panel
 
 
+def merge_factor_baseline_returns(daily_panel, return_path, model):
+    """合入所选模型的两日、十一日缩尾收益，以现有列名进入基准筛样。"""
+    column_names = {
+        f"{model}_bhar_t{h}_w": f"chAdjreturn_t_tp{h}_Recall_w"
+        for h in BASELINE_HORIZONS
+    }
+    print(f"读取两日和十一日因子收益：{return_path}", flush=True)
+    returns = pd.read_csv(
+        return_path,
+        encoding="utf-8-sig",
+        usecols=[*RECALL_DATE_KEYS, *column_names],
+        dtype={"StkcdRecall": "string", **dict.fromkeys(column_names, "float32")},
+        parse_dates=["Trddt"],
+    ).rename(columns=column_names)
+    daily_panel = daily_panel.merge(
+        returns, on=RECALL_DATE_KEYS, how="left", validate="one_to_one", indicator=True,
+    )
+    if not daily_panel.pop("_merge").eq("both").all():
+        raise ValueError("两窗因子收益表没有覆盖全部基础公司日，请核对样本期和文件完整性。")
+    for column in column_names.values():
+        print(f"{column} 缺失比例：{daily_panel[column].isna().mean():.2%}", flush=True)
+    return daily_panel
+
+
 def xtile_by_group(s, n):
     """按原文默认分位规则分组，并列值不拆分。"""
     if n < 2:
@@ -1392,7 +1430,8 @@ def compute_pattern_winsor_limits(daily_panel, p=0.01):
 def prepare_pattern_baseline_inputs(daily_panel, winsor_limits):
     """准备基准回归所需的缩尾因变量和季度标识，并整理表结构。"""
 
-    print("[基准变量] 开始生成两个基准因变量的缩尾列。", flush=True)
+    if winsor_limits:
+        print("[基准变量] 开始生成两个基准因变量的缩尾列。", flush=True)
     # 使用已经算好的阈值，先生成两个基准因变量的缩尾列。
     for col in [
         "chAdjreturn_t_tp1_Recall",
@@ -1405,7 +1444,7 @@ def prepare_pattern_baseline_inputs(daily_panel, winsor_limits):
                 winsor_limits=winsor_limits,
             )
 
-    print("[基准变量] 两个基准缩尾列处理完成，开始生成季度标识。", flush=True)
+    print("[基准变量] 开始生成季度标识。", flush=True)
     # 生成日历季度和年度—季度固定效应标识。
     daily_panel["quarter"] = daily_panel["Trddt"].dt.quarter
     daily_panel["yearQuarter"] = (
@@ -1512,44 +1551,29 @@ def baseline_regression_sample_mask(
     return result
 
 
+# 两轮基准回归共用提示变量、自身公告窗口、其他公告及新闻控制变量。
+BASELINE_RHS = (
+    [CUE_COLUMN]
+    + [f"ownEA_tm{i}" for i in range(10, 0, -1)]
+    + ["ownEA"]
+    + [f"ownEA_tp{i}" for i in range(1, 11)]
+    + [
+        "ownOtherEventER", "ownPerformanceForecastBrief",
+        "aesIncrease", "aesDecrease", "logIncreaseAEV", "logDecreaseAEV",
+    ]
+)
+
+
 def filter_pattern_baseline_sample(
     daily_panel,
     regression_sample_spec=5,
 ):
     """按选定规格，依次筛选两日和十一日基准回归样本。"""
 
-    # 被提示公司自身财报公告及前后交易日标记。
-    own_ea_cols = (
-        [f"ownEA_tm{i}" for i in range(10, 0, -1)]
-        + ["ownEA"]
-        + [f"ownEA_tp{i}" for i in range(1, 11)]
-    )
-
-    # 被提示公司自身专题事件、业绩预告或快报。
-    own_disclosure_cols = [
-        "ownOtherEventER",
-        "ownPerformanceForecastBrief",
-    ]
-
-    # 两个基准回归使用相同的解释变量。
-    baseline_rhs = (
-        ["quarterLag1size90plus"]
-        + own_ea_cols
-        + own_disclosure_cols
-        + [
-            "aesIncrease",
-            "aesDecrease",
-            "logIncreaseAEV",
-            "logDecreaseAEV",
-        ]
-    )
-
     # 先筛选事件日至后第1个交易日的样本，
     # 再在剩余样本中筛选事件日至后第10个交易日的样本。
-    for dep_col in [
-        "chAdjreturn_t_tp1_Recall_w",
-        "chAdjreturn_t_tp10_Recall_w",
-    ]:
+    for horizon in BASELINE_HORIZONS:
+        dep_col = f"chAdjreturn_t_tp{horizon}_Recall_w"
         print(
             f"[基准筛样] {dep_col}：开始，当前行数 {len(daily_panel)}。",
             flush=True,
@@ -1557,7 +1581,7 @@ def filter_pattern_baseline_sample(
         sample_mask = baseline_regression_sample_mask(
             df=daily_panel,
             dep_col=dep_col,
-            rhs_cols=baseline_rhs,
+            rhs_cols=BASELINE_RHS,
             fe_cols=["StkcdRecall", "yearQuarter"],
             cluster_cols=["StkcdRecall", "Trddt"],
             regression_sample_spec=regression_sample_spec,
@@ -1757,6 +1781,7 @@ def read_event_table(path: Path) -> pd.DataFrame:
     events = pd.read_csv(
         path,
         encoding="utf-8-sig",
+        usecols=["StkcdRecall", "date", CUE_COLUMN] if FACTOR_MODEL is not None else None,
         parse_dates=["date"],
         dtype={"StkcdRecall": "string"},
     )
@@ -1768,12 +1793,15 @@ def read_event_table(path: Path) -> pd.DataFrame:
 
 
 def load_recalled_daily_panel(root: Path, paths: dict) -> pd.DataFrame:
-    daily = load_pattern_daily_panel(paths["TRD_Dalyr_DGTW_path"])
+    # 因子收益面板直接从基础公司日起步，后面用两窗表检查覆盖。
+    base_columns = ["Stkcd", "td", "Trddt"]
+    if FACTOR_MODEL is not None:
+        base_columns.append("Filling")
     base_path = paths["eligibility_path"]
     base_parts = []
     for chunk in pd.read_csv(
         base_path,
-        usecols=["Stkcd", "td", "Trddt"],
+        usecols=base_columns,
         dtype={"Stkcd": "string"},
         parse_dates=["Trddt"],
         chunksize=CHUNK_SIZE,
@@ -1781,7 +1809,7 @@ def load_recalled_daily_panel(root: Path, paths: dict) -> pd.DataFrame:
     ):
         selected = chunk.loc[
             chunk["Trddt"].dt.year.between(START_YEAR, END_YEAR),
-            ["Stkcd", "td", "Trddt"],
+            base_columns,
         ].copy()
         if not selected.empty:
             base_parts.append(selected)
@@ -1792,12 +1820,16 @@ def load_recalled_daily_panel(root: Path, paths: dict) -> pd.DataFrame:
     base = base.drop(columns=["Stkcd"])
     if base.duplicated(["StkcdRecall", "td"]).any():
         raise ValueError("被提示公司基础样本索引的公司日键重复。")
-    daily = daily.merge(
-        base,
-        on=["StkcdRecall", "td", "Trddt"],
-        how="inner",
-        validate="1:1",
-    )
+    if FACTOR_MODEL is None:
+        daily = load_pattern_daily_panel(paths["TRD_Dalyr_DGTW_path"]).merge(
+            base,
+            on=["StkcdRecall", "td", "Trddt"],
+            how="inner",
+            validate="1:1",
+        )
+    else:
+        daily = base
+    del base, base_parts
     daily = add_own_earnings_announcement_flag(
         daily_panel=daily,
         report_path=paths["IAR_Rept_path"],
@@ -1830,6 +1862,18 @@ def add_final_panel_features(
         cue_events=events,
     )
     daily = fill_pattern_cue_indicators(daily)
+    if FACTOR_MODEL is not None:
+        # 表2和图2只需要提示、控制和因子调整收益，先用两窗筛基准样本。
+        daily = daily[[*RECALL_DATE_KEYS, "Filling", *BASELINE_RHS]].copy()
+        daily = merge_factor_baseline_returns(daily, paths["adjusted_return_path"], FACTOR_MODEL)
+        daily = prepare_pattern_baseline_inputs(daily, winsor_limits={})
+        daily = filter_pattern_baseline_sample(daily, regression_sample_spec=REGRESSION_SAMPLE_SPEC)
+        if daily.empty:
+            raise ValueError(f"{definition}筛样后没有观测。")
+        return daily.drop(columns=["quarter", "yearQuarter"]).sort_values(
+            RECALL_DATE_KEYS, ignore_index=True,
+        )
+
     daily = merge_adjusted_returns(
         daily_panel=daily,
         adjusted_return_path=paths["adjusted_return_path"],
@@ -1861,6 +1905,62 @@ def add_final_panel_features(
     daily = clean_pattern_final_columns(daily)
     return daily
 
+
+def write_factor_panel(daily, factor_path, output_path, model):
+    """逐块补入50窗收益，核对两窗锚点，并按筛样后的公司日顺序写出。"""
+    column_names = {
+        f"{model}_bhar_t{h}_w": f"chAdjreturn_t_tp{h}_Recall_w" for h in range(1, 51)
+    }
+    anchor_columns = [f"{model}_bhar_t{h}_w" for h in BASELINE_HORIZONS]
+    baseline_columns = [column_names[column] for column in anchor_columns]
+    non_return_columns = [column for column in daily if column not in baseline_columns]
+    daily_keys = pd.MultiIndex.from_frame(daily[RECALL_DATE_KEYS])
+    rows_written = 0  # 下一批应当匹配到筛样后面板的起始行位置。
+
+    print(f"读取50窗因子收益并写出最终面板：{factor_path}", flush=True)
+    with pd.read_csv(
+        factor_path,
+        encoding="utf-8-sig",
+        usecols=[*RECALL_DATE_KEYS, *column_names],
+        dtype={"StkcdRecall": "string", **dict.fromkeys(column_names, "float32")},
+        parse_dates=["Trddt"],
+        chunksize=CHUNK_SIZE,
+    ) as chunks, output_path.open("w", encoding="utf-8-sig", newline="") as output:
+        for chunk in chunks:
+            positions = daily_keys.get_indexer(pd.MultiIndex.from_frame(chunk[RECALL_DATE_KEYS]))
+            matched = positions >= 0
+            end = rows_written + int(matched.sum())
+            if end == rows_written:
+                continue
+            if not np.array_equal(positions[matched], np.arange(rows_written, end)):
+                raise ValueError("50窗因子收益表的回归公司日有缺失、重复或排序错误。")
+
+            baseline = daily.iloc[rows_written:end]
+            long_returns = chunk.loc[matched, list(column_names)].reset_index(drop=True)
+            if np.isinf(long_returns.to_numpy()).any():
+                raise ValueError("50窗因子收益表存在无穷值。")
+            # 两种输出的累积乘积和读入精度可有浮点舍入差异。
+            if not np.allclose(
+                long_returns[anchor_columns].to_numpy(), baseline[baseline_columns].to_numpy(),
+                rtol=1e-6, atol=1e-8,
+            ):
+                raise ValueError("两窗与50窗因子收益的第1窗或第10窗不一致。")
+            long_returns = long_returns.rename(columns=column_names)
+            long_returns[baseline_columns] = baseline[baseline_columns].to_numpy()
+            block = pd.concat([
+                baseline[non_return_columns].reset_index(drop=True), long_returns,
+            ], axis=1)
+            block.to_csv(
+                output, index=False, header=(rows_written == 0), date_format="%Y-%m-%d",
+            )
+            if end // 1_000_000 > rows_written // 1_000_000 or end == len(daily):
+                print(f"已写出 {end:,}/{len(daily):,} 个回归公司日。", flush=True)
+            rows_written = end
+
+    if rows_written != len(daily):
+        raise ValueError(f"50窗因子收益表仅匹配 {rows_written:,}/{len(daily):,} 个回归公司日。")
+
+
 def write_final_panel(
     root: Path,
     daily: pd.DataFrame,
@@ -1874,9 +1974,8 @@ def write_final_panel(
     """按提示口径和被解释变量口径保存最终面板及摘要。"""
     daily = daily.copy()
     daily["cueDefinition"] = definition
-    daily["industryTopN"] = (
-        int(top_n) if top_n is not None else pd.NA
-    )
+    if FACTOR_MODEL is None:
+        daily["industryTopN"] = int(top_n) if top_n is not None else pd.NA
 
     if definition == "industry_top":
         label = f"行业前{top_n}名_提示公司未清洗"
@@ -1896,13 +1995,6 @@ def write_final_panel(
     )
     summary_path = output_path.with_suffix(".json")
 
-    daily.to_csv(
-        output_path,
-        index=False,
-        encoding="utf-8-sig",
-        date_format="%Y-%m-%d",
-    )
-
     summary = {
         "stage": 3,
         "cue_definition": definition,
@@ -1912,7 +2004,7 @@ def write_final_panel(
         "industry_cue_cleaned": event_info.get("industry_cue_cleaned"),
         "start_year": START_YEAR,
         "end_year": END_YEAR,
-        "cue_column": "quarterLag1size90plus",
+        "cue_column": CUE_COLUMN,
         "return_definition": RETURN_DEFINITION,
         "return_label": RETURN_LABEL,
         "return_source_path": str(paths["adjusted_return_path"]),
@@ -1927,7 +2019,34 @@ def write_final_panel(
         "event_summary_path": str(event_summary_path),
         "output_path": str(output_path),
     }
-    save_summary(summary_path, summary)
+    if FACTOR_MODEL is None:
+        daily.to_csv(output_path, index=False, encoding="utf-8-sig", date_format="%Y-%m-%d")
+        save_summary(summary_path, summary)
+    else:
+        full_path = paths["factor_full_return_path"]
+        summary.update({
+            "factor_model": FACTOR_MODEL,
+            "factor_source": "国泰安" if RETURN_FILE == "国泰安官方" else "基础样本自算",
+            "factor_return_measure": "缩尾买入持有异常收益率",
+            "factor_full_return_path": str(full_path),
+        })
+        if output_path.exists() or summary_path.exists():
+            raise FileExistsError(f"因子回归面板或摘要已经存在：{folder}")
+        work_dir = root / "work"
+        work_dir.mkdir(exist_ok=True)
+        # 50窗读完并通过核验后提交文件，避免留下只写了一部分的正式面板。
+        with TemporaryDirectory(dir=work_dir) as temp_dir:
+            staged_panel = Path(temp_dir) / output_path.name
+            staged_summary = Path(temp_dir) / summary_path.name
+            write_factor_panel(daily, full_path, staged_panel, FACTOR_MODEL)
+            save_summary(staged_summary, summary)
+            output_path.hardlink_to(staged_panel)
+            try:
+                summary_path.hardlink_to(staged_summary)
+            except BaseException:
+                output_path.unlink()
+                raise
+        print(f"因子回归面板已保存：{output_path}", flush=True)
 
     return {
         "cue_definition": definition,
@@ -2011,6 +2130,8 @@ def finish_one_definition(
 def main(industry_top_n: int | None = None) -> dict:
     if industry_top_n is not None and industry_top_n not in SINGLE_RUN_TOP_NS:
         raise ValueError(f"单口径运行的行业名额须为 {SINGLE_RUN_TOP_NS} 之一。")
+    if FACTOR_MODEL is not None and industry_top_n is not None:
+        raise ValueError("因子收益面板使用市值90分位提示口径，请去掉行业排名参数。")
 
     root = find_root()
     paths = build_stage_paths(root)
@@ -2021,9 +2142,13 @@ def main(industry_top_n: int | None = None) -> dict:
         raise FileNotFoundError(
             f"缺少所选基础调整收益：{paths['adjusted_return_path']}"
         )
+    if FACTOR_MODEL is not None and not paths["factor_full_return_path"].is_file():
+        raise FileNotFoundError(f"缺少所选50窗因子收益：{paths['factor_full_return_path']}")
 
-    # 单独处理新增口径，或按原有顺序批量处理七种口径。
-    if industry_top_n is None:
+    # 因子模式先做市值90分位，标签模式沿用既有提示口径选择。
+    if FACTOR_MODEL is not None:
+        definitions = [("size90", None, event_root / "size90/提示事件.csv")]
+    elif industry_top_n is None:
         definitions = [
             ("size90", None, event_root / "size90/提示事件.csv"),
             ("size95", None, event_root / "size95/提示事件.csv"),
@@ -2060,7 +2185,7 @@ def main(industry_top_n: int | None = None) -> dict:
     ]
 
     # 单口径用面板自带的摘要登记，批量运行索引按被解释变量口径分别保存。
-    if industry_top_n is not None:
+    if industry_top_n is not None or FACTOR_MODEL is not None:
         return {"results": results, "index_path": None}
 
     index_path = (
