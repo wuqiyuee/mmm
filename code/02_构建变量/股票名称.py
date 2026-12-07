@@ -74,4 +74,30 @@ stkcd_names = stkcd_names.loc[
     stkcd_names['stkcd_name'].fillna('').str.strip().ne(''),
     ['Stkcd', 'stkcd_name'],
 ].drop_duplicates(ignore_index=True)
+
+
+### 输出结果
 # %%
+from pathlib import Path
+
+output_dir = Path(
+    '/Volumes/苹果资料/mmm复现数据包/中间结果/02_变量构造结果/股票名称'
+)
+output_dir.mkdir(parents=True, exist_ok=True)
+
+# 股票代码 × 曾用名，供持仓名称核对
+stkcd_names.to_csv(
+    output_dir / '股票曾用名对照表.csv',
+    index=False,
+    encoding='utf-8-sig',
+)
+
+# 股票代码 × 交易日，供查询当时的股票简称
+daily_name.to_csv(
+    output_dir / '日度股票名称表.csv.gz',
+    index=False,
+    encoding='utf-8-sig',
+    compression='gzip',
+    date_format='%Y-%m-%d',
+    chunksize=200_000,
+)

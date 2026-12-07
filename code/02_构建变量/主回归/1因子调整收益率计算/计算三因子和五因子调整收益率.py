@@ -1,7 +1,8 @@
 """按被提示公司和起始交易日构造表 2、图 2 的三因子和五因子调整收益。
 
 对每个起点用事前历史估计因子暴露。两窗模式保存表 2 的两日和十一日
-调整收益及诊断。50 窗模式保存图 2 的两日至五十一日缩尾买入持有异常收益。
+调整收益及诊断。「50窗」输出缩尾买入持有异常收益，
+「CAR 50窗」输出缩尾累计异常收益，并与既有两窗结果核对。
 """
 
 import gzip
@@ -17,12 +18,14 @@ ROOT = Path(__file__).resolve().parents[4]
 SAMPLE_DIR = ROOT / "中间结果/01_清洗后样本"
 RESULT_DIR = ROOT / "中间结果/02_变量构造结果/因子调整收益率"
 FACTOR_SOURCE = "国泰安"  # 可选“自算”或“国泰安”。
-OUTPUT_MODE = "两窗"  # 改为“50窗”时输出图 2 的全部窗口。
+OUTPUT_MODE = "两窗"  # 可选“两窗”、“50窗”（买入持有异常收益）或“CAR 50窗”。
 FACTOR_DIR = RESULT_DIR / "基础样本自算日度因子"
 OUTPUT = RESULT_DIR / "基础样本三因子和五因子调整收益_两日和十一日.csv"
 OFFICIAL_OUTPUT = RESULT_DIR / "国泰安官方三因子和五因子调整收益_两日和十一日.csv"
 FULL_OUTPUT = RESULT_DIR / "基础样本三因子和五因子调整收益_50窗.csv.gz"
 OFFICIAL_FULL_OUTPUT = RESULT_DIR / "国泰安官方三因子和五因子调整收益_50窗.csv.gz"
+CAR_FULL_OUTPUT = RESULT_DIR / "基础样本三因子和五因子调整收益_CAR_50窗.csv.gz"
+OFFICIAL_CAR_FULL_OUTPUT = RESULT_DIR / "国泰安官方三因子和五因子调整收益_CAR_50窗.csv.gz"
 
 CSMAR_DIR = ROOT / "input/CSMAR"
 OFFICIAL_FACTOR_FILES = {
@@ -132,7 +135,10 @@ def fit_exposures(hist_td, stock_ret, factors, start_td):
 
 
 # 4. 固定事前系数，预测窗口日收益并计算两种调整收益
-def calculate_stock(stock, model_factors, td_origin, first_start, last_start, *, full_windows=False):
+def calculate_stock(
+    stock, model_factors, td_origin, first_start, last_start, *,
+    full_windows=False, full_measure="bhar",
+):
     stock = stock.sort_values("td").set_index("td", verify_integrity=True)
     starts = stock.loc[first_start:last_start]
     if starts.empty:
@@ -159,10 +165,10 @@ def calculate_stock(stock, model_factors, td_origin, first_start, last_start, *,
     hist = stock.loc[stock["Filling"].eq(0)]
     hist_td = hist.index.to_numpy()
     if full_windows:
-        # 每列对应从起点累计到当天的实际复利乘积与收益完整性。
-        actual_growth = np.cumprod(1 + actual, axis=1)
         actual_complete = np.logical_and.accumulate(np.isfinite(actual), axis=1)
         full_returns = {}  # 先按列收集长窗结果，一次构造收益表。
+        if full_measure == "bhar":
+            actual_growth = np.cumprod(1 + actual, axis=1)
 
     for model, factors in model_factors.items():
         beta, nobs, fit_status = fit_exposures(
@@ -178,22 +184,23 @@ def calculate_stock(stock, model_factors, td_origin, first_start, last_start, *,
         expected = event_factors[:, :, 0] + (beta[:, 0, None] + factor_contribution) / 100
 
         if full_windows:
-            # 某日缺值或预测收益不大于 −100% 时，复利窗口从该日开始无效。
-            predictable = (
-                np.isfinite(event_factors).all(axis=2)
-                & np.isfinite(expected)
-                & (expected > -1)
-            )
+            predictable = np.isfinite(event_factors).all(axis=2) & np.isfinite(expected)
+            if full_measure == "bhar":
+                # 预测收益不大于 −100% 时，复利窗口从该日开始无效。
+                predictable &= expected > -1
             expected_complete = np.logical_and.accumulate(predictable, axis=1)
             with np.errstate(over="ignore", invalid="ignore"):
-                bhar = actual_growth - np.cumprod(1 + expected, axis=1)
+                if full_measure == "bhar":
+                    cumulative_returns = actual_growth - np.cumprod(1 + expected, axis=1)
+                else:
+                    cumulative_returns = np.cumsum(actual - expected, axis=1)
             valid = (
                 (fit_status == 0)[:, None] & actual_complete & expected_complete
-                & np.isfinite(bhar)
-            )# 判断哪些 BHAR 可以保留
-            bhar[~valid] = np.nan
-            for h in FULL_HORIZONS:
-                full_returns[f"{model}_bhar_t{h}"] = bhar[:, h] # 提取50个 BHAR 窗口
+                & np.isfinite(cumulative_returns)
+            )
+            cumulative_returns[~valid] = np.nan
+            for h in horizons:
+                full_returns[f"{model}_{full_measure}_t{h}"] = cumulative_returns[:, h]
             continue
 
         result[f"{model}_nobs"] = nobs # 区分两种输出模式
@@ -286,7 +293,7 @@ def print_progress(stage, previous, completed, total, unit):
 
 def iter_stock_results(
     sample, model_factors, td_origin, first_start, last_start, *,
-    first_td, last_td, full_windows, expected_rows,
+    first_td, last_td, full_windows, expected_rows, full_measure="bhar",
 ):
     """按行情分块合并资格索引，依次生成每只股票的调整收益。"""
     processed_rows = 0
@@ -305,7 +312,7 @@ def iter_stock_results(
         for _, stock in panel.groupby("Stkcd", sort=False):
             result = calculate_stock(
                 stock, model_factors, td_origin, first_start, last_start,
-                full_windows=full_windows,
+                full_windows=full_windows, full_measure=full_measure,
             )
             if result is not None:
                 yield result
@@ -317,11 +324,65 @@ def iter_stock_results(
 
 
 # 7. 50 窗结果按列计算全样本缩尾阈值，分批输出图 2 所需的收益
-def save_full_window_returns(results, output_path, expected_rows, dates, td_origin):
+def check_car_anchors(
+    reference_path, raw_returns, columns, limits, stock_codes, start_tds, dates, td_origin,
+):
+    """逐块复核两日和十一日累计异常收益的公司日键、原值和缩尾值。"""
+    anchors = [f"{model}_car_t{h}" for model in MODEL_FILES for h in HORIZONS]
+    winsorized_anchors = [f"{column}_w" for column in anchors]
+    anchor_indices = [columns.index(column) for column in anchors]
+    rows_checked = 0
+    total_rows = len(stock_codes)
+    print_progress("核对既有两窗累计异常收益", 0, 0, total_rows, "公司日")
+    with pd.read_csv(
+        reference_path,
+        usecols=["StkcdRecall", "Trddt", "td", *anchors, *winsorized_anchors],
+        dtype={"StkcdRecall": "int32", "td": "int32"},
+        parse_dates=["Trddt"],
+        encoding="utf-8-sig",
+        chunksize=250_000,
+    ) as chunks:
+        for reference in chunks:
+            end = rows_checked + len(reference)
+            rows = slice(rows_checked, end)
+            if (
+                not np.array_equal(reference["StkcdRecall"].to_numpy(), stock_codes[rows])
+                or not np.array_equal(reference["td"].to_numpy(), start_tds[rows])
+                or not np.array_equal(
+                    reference["Trddt"].to_numpy(), dates[start_tds[rows] - td_origin],
+                )
+            ):
+                raise ValueError(f"{reference_path.name} 的公司日键与新结果不一致。")
+
+            raw = raw_returns[anchor_indices, rows].T
+            clipped = np.clip(raw, limits[anchor_indices, 0], limits[anchor_indices, 1])
+            for fields, computed in ((anchors, raw), (winsorized_anchors, clipped)):
+                matches = np.isclose(
+                    reference[fields].to_numpy(), computed, rtol=1e-8, atol=1e-10,
+                    equal_nan=True,
+                )
+                if not matches.all():
+                    row, column = np.argwhere(~matches)[0]
+                    stock = reference["StkcdRecall"].iat[row]
+                    date = reference["Trddt"].iat[row]
+                    raise ValueError(
+                        f"{reference_path.name} 中股票 {stock:06d} 在 {date:%Y-%m-%d} "
+                        f"的 {fields[column]} 数值或缺失位置与新结果不一致。"
+                    )
+            print_progress("核对既有两窗累计异常收益", rows_checked, end, total_rows, "公司日")
+            rows_checked = end
+    if rows_checked != total_rows:
+        raise ValueError(f"{reference_path.name} 的公司日行数与新结果不一致。")
+
+
+def save_full_window_returns(
+    results, output_path, expected_rows, dates, td_origin, *,
+    full_measure="bhar", reference_path=None,
+):
     """磁盘缓存保留原值，用于逐列缩尾和分批生成压缩表。"""
     if expected_rows == 0:
         raise ValueError("指定期间没有合格的起始公司日。")
-    columns = [f"{model}_bhar_t{h}" for model in MODEL_FILES for h in FULL_HORIZONS]
+    columns = [f"{model}_{full_measure}_t{h}" for model in MODEL_FILES for h in FULL_HORIZONS]
     output_columns = [f"{column}_w" for column in columns]
     stock_codes = np.empty(expected_rows, dtype="int32")
     start_tds = np.empty(expected_rows, dtype="int32")
@@ -353,6 +414,11 @@ def save_full_window_returns(results, output_path, expected_rows, dates, td_orig
             limits[col] = pd.Series(raw_returns[col], copy=False).quantile([0.01, 0.99]).to_numpy()
             print_progress("计算缩尾阈值", col, col + 1, column_count, "列")
 
+        if reference_path is not None:
+            check_car_anchors(
+                reference_path, raw_returns, columns, limits, stock_codes, start_tds, dates, td_origin,
+            )
+
         print_progress("压缩写出", 0, 0, rows_written, "公司日")
         with output_path.open("xb", buffering=0) as compressed_file:
             try:
@@ -382,14 +448,22 @@ def save_full_window_returns(results, output_path, expected_rows, dates, td_orig
 def main():
     if FACTOR_SOURCE not in ("自算", "国泰安"):
         raise ValueError("因子来源请选择‘自算’或‘国泰安’。")
-    if OUTPUT_MODE not in ("两窗", "50窗"):
-        raise ValueError("输出模式请选择‘两窗’或‘50窗’。")
+    if OUTPUT_MODE not in ("两窗", "50窗", "CAR 50窗"):
+        raise ValueError("输出模式请选择‘两窗’、‘50窗’或‘CAR 50窗’。")
     use_official = FACTOR_SOURCE == "国泰安"
-    full_windows = OUTPUT_MODE == "50窗"
-    if full_windows:
+    full_windows = OUTPUT_MODE != "两窗"
+    full_measure = "car" if OUTPUT_MODE == "CAR 50窗" else "bhar"
+    short_output = OFFICIAL_OUTPUT if use_official else OUTPUT
+    reference_path = None
+    if full_measure == "car":
+        output_path = OFFICIAL_CAR_FULL_OUTPUT if use_official else CAR_FULL_OUTPUT
+        reference_path = short_output
+        if not reference_path.is_file():
+            raise FileNotFoundError(f"缺少两窗累计异常收益核对文件：{reference_path}")
+    elif full_windows:
         output_path = OFFICIAL_FULL_OUTPUT if use_official else FULL_OUTPUT
     else:
-        output_path = OFFICIAL_OUTPUT if use_official else OUTPUT
+        output_path = short_output
 
     print(f"因子来源为{FACTOR_SOURCE}，输出模式为{OUTPUT_MODE}。", flush=True)
     print(f"本次输出 {output_path}", flush=True)
@@ -450,11 +524,14 @@ def main():
     stock_results = iter_stock_results(
         sample, model_factors, td_origin, first_start, last_start,
         first_td=first_td, last_td=last_td, full_windows=full_windows,
-        expected_rows=expected_rows,
+        expected_rows=expected_rows, full_measure=full_measure,
     )
     dates = calendar["Trddt"].to_numpy()
     if full_windows:
-        save_full_window_returns(stock_results, output_path, expected_rows, dates, td_origin)
+        save_full_window_returns(
+            stock_results, output_path, expected_rows, dates, td_origin,
+            full_measure=full_measure, reference_path=reference_path,
+        )
         print(f"已输出 {expected_rows:,} 个公司日：{output_path}", flush=True)
         return
 

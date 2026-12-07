@@ -13,8 +13,8 @@ import os
 
 os.chdir('/Volumes/苹果资料/mmm复现数据包')
 
-begdate = '03/01/1980'
-enddate = '12/31/2025'
+begdate = pd.Timestamp('2004-01-01')
+enddate = pd.Timestamp('2025-12-31')
 
 path = '中间结果/00_合并原始数据/CSMAR_日个股回报率(升级测试)_1995_2026.csv'
 A_share = [1,4,16,32]
@@ -99,20 +99,16 @@ with zipfile.ZipFile(report_path) as z:
 
 
 ### 清洗基金公告日期表
-# 筛选半年报和年报
-fund_report = fund_report[
-    fund_report['ReportTypeID'].isin([5, 6])
-].copy()
-
-# 筛选半年报、年报和季报
-# fund_report = fund_report[
-#     fund_report['ReportTypeID'].isin([1,2,3,4,5, 6])
-# ].copy()
 
 # 统一报告期字段名称
 fund_report = fund_report.rename(
     columns={'EndDate': 'rdate'}
 )
+
+# 筛选半年报、年报和季报
+# fund_report = fund_report[
+#     fund_report['ReportTypeID'].isin([1,2,3,4,5, 6])
+# ].copy()
 
 # 仅保留标准半年末及年末报告
 fund_report = fund_report[
@@ -223,21 +219,25 @@ company_report['last_report'] = (
     | (next_period - company_report['period'] > 1)
 )
 
-### 计算每个报告期的机构总数
+### 计算每个报告期的机构（基金管理公司）总数
+# 统计的是报告样本中全部基金管理公司的数量，而不是持有某只股票的管理公司数量
+# 作为最终哦功能是的分母
 company_report['NumInst'] = (
     company_report.groupby('rdate')['FundCompanyID']
     .transform('nunique')
 )
 
+
 # ==============================================================================
-# Step 3：读取基金持仓，并匹配报告日期与基金管理公司
+# Step 3：提取基金持仓并匹配A股证券
 # ==============================================================================
+
+# Step 3.1：读取基金股票投资明细
 # %%
 data_dir = Path('/Volumes/苹果资料/mmm复现数据包/input/CSMAR')
 
-use_historical_names = False       # 是否补回有效期内正式名称精确命中的持仓
-compare_institution_holdings = False  # 是否用官方机构持股明细对账
-# 两个开关分别控制 Step 4 的历史名称补回和 Step 5 的持仓数据对账，暂时都不执行。
+
+compare_institution_holdings = True  # 是否用官方机构持股明细对账
 
 fund_dir = data_dir / '公募基金'
 holdings_list = []
@@ -272,9 +272,13 @@ if not holdings_list:
 
 holdings = pd.concat(holdings_list, ignore_index=True)
 holdings = holdings.rename(columns={'EndDate': 'rdate'})
+# 限定基金持仓的样本时间范围
+holdings = holdings.loc[
+    holdings['rdate'].between(begdate, enddate)
+].copy()
 del holdings_list, data
 
-# 匹配基金管理公司与报告披露日期
+# Step 3.2：匹配基金报告及管理公司信息
 report_keys = ['FundID', 'rdate', 'ReportTypeID']
 holdings_v1 = holdings.merge(
     fst_vint[report_keys + ['FundCompanyID', 'DeclareDate']],
@@ -291,13 +295,10 @@ holdings_v1 = holdings_v1.loc[
 ].drop(columns='_merge')
 del holdings
 
-# ==============================================================================
-# Step 4：匹配期末行情，再核对证券名称
-# ==============================================================================
-# %%
+# Step 3.3：识别A股持仓并核验股票名称
 # 构建A股股票匹配表
 stock_map = (
-    stock_qend[['Stkcd', 'qdate', 'Trddt']]
+    stock_qend[['Stkcd', 'qdate', 'Trddt', 'Clsprc']]
     .rename(columns={'qdate': 'rdate'})
     .drop_duplicates()
 )
@@ -317,26 +318,28 @@ for part in pd.read_csv(
     chunksize=500_000,
 ):
     names = part.loc[part['TradingDate'].isin(quote_dates)].copy()
-    names['Symbol'] = names['Symbol'].str.strip().str.zfill(6)
+    names['Symbol'] = names['Symbol'].str.strip().str.zfill(6)# 代码统一为6位字符串
     names['ShortName'] = names['ShortName'].str.strip()
     name_parts.append(names.loc[names['ShortName'].fillna('').ne('')])
 
-# 同一只股票在同一天有多个不同简称时，该日简称留空。
 stock_names = (
     pd.concat(name_parts, ignore_index=True)
     .rename(columns={'Symbol': 'Stkcd', 'TradingDate': 'Trddt'})
     .drop_duplicates()
-    .drop_duplicates(['Stkcd', 'Trddt'], keep=False)
 )
 stock_map = stock_map.merge(
-    stock_names, on=['Stkcd', 'Trddt'], how='left', validate='many_to_one'
-)
+    stock_names,
+    on=['Stkcd', 'Trddt'],
+    how='left',
+    validate='many_to_one',
+)# 合并简称至stock_map
 
-# 沿用持仓原始证券代码匹配行情，保留报告期末与实际行情日。
+### 将基金持仓与 A 股股票表匹配（希望实现仅保留A股持仓）
 holdings_check = holdings_v1.rename(columns={'Symbol': 'Stkcd'}).merge(
     stock_map, on=['Stkcd', 'rdate'], how='left', validate='many_to_one'
 )
 
+# 清洗股票名称并进行匹配
 def clean_name(name):
     return (
         name.astype('string')
@@ -346,10 +349,12 @@ def clean_name(name):
         .str.casefold()
     )
 
+# 分别清洗基金持仓名称和 A 股行情名称：
 fund_name = clean_name(holdings_check['StockName'])
 quote_name = clean_name(holdings_check['ShortName'])
-has_quote = holdings_check['Trddt'].notna()
-same_name = has_quote & fund_name.ne('') & fund_name.eq(quote_name)
+has_quote = holdings_check['Trddt'].notna()# 股票代码和报告期是否成功匹配到 A 股行情
+same_name = has_quote & fund_name.ne('') & fund_name.eq(quote_name)# 在成功匹配行情的基础上，股票名称是否一致。
+
 
 # 仅对名称尚未匹配的 688 股票处理末尾 -U、-W。
 check_suffix = has_quote & ~same_name & holdings_check['Stkcd'].str.fullmatch(
@@ -360,51 +365,39 @@ quote_base = quote_name.loc[check_suffix].str.replace(r'-(?:u|w)$', '', regex=Tr
 suffix_rows = fund_base.index[fund_base.ne('') & fund_base.eq(quote_base)]
 name_ok = same_name | holdings_check.index.isin(suffix_rows)
 
-# 可选口径：同代码的历史名称须精确命中，且有效期与披露窗口重叠。
-if use_historical_names:
-    change_path = (
-        data_dir / '上市公司基本信息变更表（1990-12-10至2026-12-31)'
-        / 'STK_LISTEDCOINFOCHG.csv'
-    )
-    changes = pd.read_csv(
-        change_path,
-        usecols=['Symbol', 'SecurityID', 'ChangedItem', 'ImplementDate', 'Value_After'],
-        dtype=str,
-    ).rename(columns={'Symbol': 'Stkcd'})
 
-    changes = changes.loc[
-        changes['ChangedItem'].isin(['证券简称', '公司简称', '公司全称'])
-    ].copy()
-    changes['valid_from'] = pd.to_datetime(changes['ImplementDate'], errors='coerce')
-    changes = changes.dropna(subset=['valid_from'])
+# 对已有沪深行情、但名称尚未通过的持仓，按「股票代码 × 曾用简称」补回。
+alias_path = data_dir.parent.parent / (
+    '中间结果/02_变量构造结果/股票名称/股票曾用名对照表.csv'
+)
+aliases = pd.read_csv(
+    alias_path,
+    usecols=['Stkcd', 'stkcd_name'],
+    dtype={'Stkcd': 'string', 'stkcd_name': 'string'},
+    encoding='utf-8-sig',
+)
 
-    name_event_keys = ['Stkcd', 'SecurityID', 'ChangedItem']
-    changes = changes.sort_values(name_event_keys + ['valid_from'])
-    changes['valid_to'] = changes.groupby(name_event_keys)['valid_from'].shift(-1)
-    changes['name_key'] = clean_name(changes['Value_After'])
+# 用与持仓名称相同的规则清洗曾用简称，再去掉空名称和重复键。
+aliases['name_key'] = clean_name(aliases['stkcd_name'])
+alias_keys = aliases.loc[
+    aliases['name_key'].ne(''), ['Stkcd', 'name_key']
+].drop_duplicates()
 
-    review = holdings_check.loc[
-        has_quote & ~name_ok, ['Stkcd', 'rdate', 'DeclareDate']
-    ].copy()
-    review['name_key'] = fund_name.loc[review.index]
-    review['window_end'] = review['DeclareDate'].where(
-        review['DeclareDate'].ge(review['rdate']), review['rdate']
-    )
+# 记录命中的原始持仓行号，不把字典合并到持仓明细。
+alias_review = holdings_check.loc[
+    has_quote & ~name_ok & fund_name.ne(''), ['Stkcd']
+].copy()
+alias_review['name_key'] = fund_name.loc[alias_review.index]
 
-    pairs = review.reset_index(names='holding_row').merge(
-        changes.loc[
-            changes['name_key'].ne(''),
-            ['Stkcd', 'name_key', 'valid_from', 'valid_to'],
-        ],
-        on=['Stkcd', 'name_key'],
-        how='inner',
-    )
-    valid = pairs['valid_from'].le(pairs['window_end']) & (
-        pairs['valid_to'].isna() | pairs['rdate'].lt(pairs['valid_to'])
-    )
-    history_rows = pairs.loc[valid, 'holding_row'].unique()
-    name_ok = name_ok | holdings_check.index.isin(history_rows)
-    print(f'历史正式名称补回：{len(history_rows):,} 条')
+alias_hits = alias_review.reset_index(names='holding_row').merge(
+    alias_keys,
+    on=['Stkcd', 'name_key'],
+    how='inner',
+    validate='many_to_one',
+)
+
+name_ok = name_ok | holdings_check.index.isin(alias_hits['holding_row'])
+print(f'曾用名字典补回：{len(alias_hits):,} 条')
 
 # 已核实的同名港股。FundID 是库内基金编号，不是基金主代码。
 case_cols = [
@@ -429,7 +422,55 @@ matched_cases = case_candidates.reset_index(names='holding_row').merge(
 )
 is_foreign = holdings_check.index.isin(matched_cases['holding_row'])
 
-# 主样本，以及两批留作核查的未纳入记录。
+# 从公司文件提取沪深 A 股的中文和英文全称
+company_path = data_dir / '公司文件(1990-12-10至2026-08-21)' / 'TRD_Co.csv'
+company = pd.read_csv(
+    company_path,
+    usecols=['Stkcd', 'Markettype', 'Conme', 'Conme_en'],
+    dtype={'Stkcd': 'string'},
+)
+company = company.loc[company['Markettype'].isin(A_share)]
+
+# 整理成「股票代码 × 清洗后的公司全称」，每个匹配键只保留一行
+full_names = company.melt(
+    id_vars='Stkcd',
+    value_vars=['Conme', 'Conme_en'],
+    value_name='full_name',
+)
+full_names['name_key'] = clean_name(full_names['full_name'])
+full_name_keys = full_names.loc[
+    full_names['name_key'].ne(''), ['Stkcd', 'name_key']
+].drop_duplicates()
+
+# 只核对已接上沪深行情、尚未通过名称校验的持仓
+full_name_review = holdings_check.loc[
+    has_quote & ~name_ok & ~is_foreign & fund_name.ne(''),
+    ['Stkcd', 'Shares', 'MarketValue', 'Clsprc'],
+].copy()
+full_name_review['name_key'] = fund_name.loc[full_name_review.index]
+
+full_name_hits = full_name_review.reset_index(names='holding_row').merge(
+    full_name_keys,
+    on=['Stkcd', 'name_key'],
+    how='inner',
+    validate='many_to_one',
+)
+
+# 用持股数和未复权收盘价复算市值，容许半分钱误差
+value_from_price = full_name_hits['Shares'] * full_name_hits['Clsprc']
+price_ok = (
+    full_name_hits['Shares'].gt(0)
+    & full_name_hits['Clsprc'].gt(0)
+    & full_name_hits['MarketValue'].sub(value_from_price).abs().le(0.005)
+)
+restored_rows = full_name_hits.loc[price_ok, 'holding_row']
+name_ok = name_ok | holdings_check.index.isin(restored_rows)
+
+print(f'同代码、公司全称匹配：{len(full_name_hits):,} 条')
+print(f'公司全称与价格均通过，补回：{len(restored_rows):,} 条')
+
+
+# 得到最终的 A 股基金持仓表
 keep = name_ok & ~is_foreign
 holdings_a = holdings_check.loc[keep].reset_index(drop=True)
 holdings_name_review = holdings_check.loc[has_quote & ~name_ok].copy()
@@ -450,10 +491,9 @@ if n_quote:
     if quote_value > 0:
         print(f'排除市值占有行情候选市值比例：{excluded_value / quote_value:.2%}')
 
-# ==============================================================================
-# Step 5：可选。用同一批基金和报告期，与机构持股明细对账
-# ==============================================================================
-# %%
+# Step 3.4：与机构持股明细表交叉验证（可选）
+
+# 读取机构持股明细表
 if compare_institution_holdings:
     inst_dir = (
         data_dir / '公司研究系列-机构投资者'
@@ -474,12 +514,13 @@ if compare_institution_holdings:
                 ):
                     continue
 
+                # 筛选可以用于对账的持仓记录
                 detail = pd.read_csv(z.open(member), usecols=inst_cols, dtype=str)
                 detail = detail.loc[
-                    detail['Source'].eq('3') & detail['SystematicsID'].eq('P9401')
+                    detail['Source'].isin(['1', '2', '3']) & detail['SystematicsID'].eq('P9401')
                 ].copy()
 
-                # 基金编号缺失时，用持股人编号尝试匹配基金报告。
+                # 统一两张表的字段
                 detail['FundID'] = detail['FundID'].str.strip().replace('', pd.NA)
                 detail['FundID'] = detail['FundID'].fillna(
                     detail['ShareHolderID'].str.strip()
@@ -487,11 +528,13 @@ if compare_institution_holdings:
                 detail['rdate'] = pd.to_datetime(detail['EndDate'], errors='coerce')
                 detail['Stkcd'] = detail['Symbol'].str.strip().str.zfill(6)
                 detail['Shares'] = pd.to_numeric(detail['Holdshares'], errors='coerce')
-                inst_parts.append(detail[['FundID', 'rdate', 'Stkcd', 'Shares']])
+                inst_parts.append(detail[['FundID', 'rdate', 'Stkcd', 'Shares']])# 转换后只保留四个字段
 
     if not inst_parts:
         raise FileNotFoundError(f'没有读取到机构持股明细：{inst_dir}')
 
+
+    # 将两套数据限制在相同的样本范围
     fund_dates = ['FundID', 'rdate']
     stock_dates = ['Stkcd', 'rdate']
     institution_holdings = (
@@ -506,6 +549,7 @@ if compare_institution_holdings:
             on=stock_dates, how='inner', validate='many_to_one',
         )
     )
+    # 仅保留持股数量大于 0 的记录
     institution_holdings = institution_holdings.loc[institution_holdings['Shares'].gt(0)]
 
     common_fund_dates = institution_holdings[fund_dates].drop_duplicates()
@@ -513,6 +557,7 @@ if compare_institution_holdings:
         common_fund_dates, on=fund_dates, how='inner', validate='many_to_one'
     )
 
+    # 在股票层面汇总持仓
     by_stock_main = main_compare.groupby(stock_dates).agg(
         shares_main=('Shares', 'sum'),
         n_funds_main=('FundID', 'nunique'),
@@ -522,6 +567,7 @@ if compare_institution_holdings:
         n_funds_inst=('FundID', 'nunique'),
     )
 
+    # 比较两套数据之间的差异
     holdings_compare = by_stock_main.join(by_stock_inst, how='outer').reset_index()
     holdings_compare['shares_diff'] = (
         holdings_compare['shares_main'].fillna(0)
@@ -534,3 +580,17 @@ if compare_institution_holdings:
 
     print(f'对照覆盖的基金 × 报告期：{len(common_fund_dates):,} 组')
     print(f'对照覆盖的股票 × 报告期：{len(holdings_compare):,} 组')
+
+# %%
+# ==============================================================================
+# Step 4：统一持股数量口径并聚合至机构层面
+# ==============================================================================
+
+# Step 4.1：检查重复持仓及异常记录
+
+# Step 4.2：统一持股数量口径
+
+# Step 4.3：将基金持仓聚合至基金管理公司层面
+
+# Step 4.4：匹配机构报告连续性及机构总数
+# %%

@@ -5,7 +5,8 @@
 特征调整收益、干扰和盈余惊喜分组、缩尾、基准样本筛选及未来提示变量。
 参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
 用 --industry-top-n 指定6、7或8时，只合并所选行业排名口径的面板。
-用 --return-definition 选择因子收益时，生成市值90分位的表2和图2共用面板。
+用 --return-definition 选择因子收益时，默认生成市值90分位面板，
+指定 --industry-top-n 5 时生成行业前5名面板。
 CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射至下一交易日。
 """
 
@@ -25,6 +26,7 @@ START_YEAR = 2005
 END_YEAR = 2025
 REGRESSION_SAMPLE_SPEC = 5
 SINGLE_RUN_TOP_NS = (6, 7, 8)
+FACTOR_INDUSTRY_TOP_N = 5
 CHUNK_SIZE = 250_000
 STAGE_ROOT_NAME = "三阶段合并"
 EVENT_ROOT_NAME = "提示事件"
@@ -80,8 +82,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--industry-top-n",
         type=int,
-        choices=SINGLE_RUN_TOP_NS,
-        help="只生成指定行业排名口径的标签收益面板。因子收益使用市值90分位提示口径。",
+        choices=(FACTOR_INDUSTRY_TOP_N, *SINGLE_RUN_TOP_NS),
+        help="只生成指定行业排名口径的面板。因子收益可选5，标签收益可选6、7或8。",
     )
 
     cli_args = parser.parse_args()
@@ -2128,10 +2130,11 @@ def finish_one_definition(
 
 
 def main(industry_top_n: int | None = None) -> dict:
-    if industry_top_n is not None and industry_top_n not in SINGLE_RUN_TOP_NS:
-        raise ValueError(f"单口径运行的行业名额须为 {SINGLE_RUN_TOP_NS} 之一。")
-    if FACTOR_MODEL is not None and industry_top_n is not None:
-        raise ValueError("因子收益面板使用市值90分位提示口径，请去掉行业排名参数。")
+    allowed_top_ns = (
+        (FACTOR_INDUSTRY_TOP_N,) if FACTOR_MODEL is not None else SINGLE_RUN_TOP_NS
+    )
+    if industry_top_n is not None and industry_top_n not in allowed_top_ns:
+        raise ValueError(f"当前收益口径的单次运行行业名额须为 {allowed_top_ns} 之一。")
 
     root = find_root()
     paths = build_stage_paths(root)
@@ -2145,10 +2148,12 @@ def main(industry_top_n: int | None = None) -> dict:
     if FACTOR_MODEL is not None and not paths["factor_full_return_path"].is_file():
         raise FileNotFoundError(f"缺少所选50窗因子收益：{paths['factor_full_return_path']}")
 
-    # 因子模式先做市值90分位，标签模式沿用既有提示口径选择。
-    if FACTOR_MODEL is not None:
+    if industry_top_n is not None:
+        event_path = event_root / f"行业前{industry_top_n}名_提示公司未清洗" / "提示事件.csv"
+        definitions = [("industry_top", industry_top_n, event_path)]
+    elif FACTOR_MODEL is not None:
         definitions = [("size90", None, event_root / "size90/提示事件.csv")]
-    elif industry_top_n is None:
+    else:
         definitions = [
             ("size90", None, event_root / "size90/提示事件.csv"),
             ("size95", None, event_root / "size95/提示事件.csv"),
@@ -2158,9 +2163,6 @@ def main(industry_top_n: int | None = None) -> dict:
             ("industry_top", 5, event_root / "行业前5名_提示公司未清洗/提示事件.csv"),
             ("industry_top", 10, event_root / "行业前10名_提示公司未清洗/提示事件.csv"),
         ]
-    else:
-        event_path = event_root / f"行业前{industry_top_n}名_提示公司未清洗" / "提示事件.csv"
-        definitions = [("industry_top", industry_top_n, event_path)]
 
     # 开始计算前，检查各口径的事件表和摘要是否齐全。
     for definition, top_n, event_path in definitions:
