@@ -6,7 +6,7 @@
 参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
 用 --industry-top-n 指定6、7或8时，只合并所选行业排名口径的面板。
 用 --return-definition 选择因子收益时，默认生成市值90分位面板，
-指定 --industry-top-n 5 时生成行业前5名面板。
+指定 --industry-top-n 5 时生成行业前5名面板。口径名带 _car 时使用累计异常收益。
 CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射至下一交易日。
 """
 
@@ -34,22 +34,29 @@ FINAL_ROOT_NAME = "最终面板"
 # 本次使用的被解释变量口径。
 RETURN_DEFINITION = "self_built_labels"
 
-# 依次为输出口径名称、上游文件名或前缀、因子模型前缀（标签收益为空）。
+# 依次为输出口径名称、上游文件名或前缀、因子模型、因子收益指标。
+# 标签收益没有因子模型和因子收益指标。
 RETURN_SETTINGS = {
     "self_built_labels": (
         "自算标签收益",
         "DGTW特征调整收益率.csv",
+        None,
         None,
     ),
     "official_labels": (
         "官方标签收益",
         "官方标签_特征调整收益率.csv",
         None,
+        None,
     ),
-    "official_ff3": ("国泰安三因子收益", "国泰安官方", "ff3"),
-    "official_ff5": ("国泰安五因子收益", "国泰安官方", "ff5"),
-    "self_ff3": ("自算三因子收益", "基础样本", "ff3"),
-    "self_ff5": ("自算五因子收益", "基础样本", "ff5"),
+    "official_ff3": ("国泰安三因子收益", "国泰安官方", "ff3", "bhar"),
+    "official_ff5": ("国泰安五因子收益", "国泰安官方", "ff5", "bhar"),
+    "self_ff3": ("自算三因子收益", "基础样本", "ff3", "bhar"),
+    "self_ff5": ("自算五因子收益", "基础样本", "ff5", "bhar"),
+    "official_ff3_car": ("国泰安三因子CAR", "国泰安官方", "ff3", "car"),
+    "official_ff5_car": ("国泰安五因子CAR", "国泰安官方", "ff5", "car"),
+    "self_ff3_car": ("自算三因子CAR", "基础样本", "ff3", "car"),
+    "self_ff5_car": ("自算五因子CAR", "基础样本", "ff5", "car"),
 }
 RECALL_DATE_KEYS = ["StkcdRecall", "Trddt"]
 CUE_COLUMN = "quarterLag1size90plus"
@@ -67,7 +74,8 @@ if __name__ == "__main__":
         default=RETURN_DEFINITION,
         help=(
             "被解释变量口径。self_built_labels 和 official_labels 为自算和官方标签收益；"
-            "official_ff3、official_ff5、self_ff3、self_ff5 为国泰安及自算的三因子、五因子收益。"
+            "official_ff3、official_ff5、self_ff3、self_ff5 为国泰安及自算的三因子、五因子"
+            "买入持有异常收益，加 _car 后缀时使用累计异常收益。"
         ),
     )
 
@@ -94,7 +102,7 @@ if __name__ == "__main__":
 if RETURN_DEFINITION not in RETURN_SETTINGS:
     raise ValueError(f"无法识别被解释变量口径：{RETURN_DEFINITION}")
 
-RETURN_LABEL, RETURN_FILE, FACTOR_MODEL = RETURN_SETTINGS[RETURN_DEFINITION]
+RETURN_LABEL, RETURN_FILE, FACTOR_MODEL, FACTOR_RETURN_MEASURE = RETURN_SETTINGS[RETURN_DEFINITION]
 
 
 
@@ -123,7 +131,8 @@ def build_stage_paths(root: Path) -> dict:
         factor_dir = root / "中间结果/02_变量构造结果/因子调整收益率"
         factor_filename = f"{RETURN_FILE}三因子和五因子调整收益"
         paths["adjusted_return_path"] = factor_dir / f"{factor_filename}_两日和十一日.csv"
-        paths["factor_full_return_path"] = factor_dir / f"{factor_filename}_50窗.csv.gz"
+        full_window_suffix = "CAR_50窗" if FACTOR_RETURN_MEASURE == "car" else "50窗"
+        paths["factor_full_return_path"] = factor_dir / f"{factor_filename}_{full_window_suffix}.csv.gz"
     return paths
 
 
@@ -1186,10 +1195,10 @@ def merge_adjusted_returns(
     return daily_panel
 
 
-def merge_factor_baseline_returns(daily_panel, return_path, model):
+def merge_factor_baseline_returns(daily_panel, return_path, model, measure):
     """合入所选模型的两日、十一日缩尾收益，以现有列名进入基准筛样。"""
     column_names = {
-        f"{model}_bhar_t{h}_w": f"chAdjreturn_t_tp{h}_Recall_w"
+        f"{model}_{measure}_t{h}_w": f"chAdjreturn_t_tp{h}_Recall_w"
         for h in BASELINE_HORIZONS
     }
     print(f"读取两日和十一日因子收益：{return_path}", flush=True)
@@ -1867,7 +1876,9 @@ def add_final_panel_features(
     if FACTOR_MODEL is not None:
         # 表2和图2只需要提示、控制和因子调整收益，先用两窗筛基准样本。
         daily = daily[[*RECALL_DATE_KEYS, "Filling", *BASELINE_RHS]].copy()
-        daily = merge_factor_baseline_returns(daily, paths["adjusted_return_path"], FACTOR_MODEL)
+        daily = merge_factor_baseline_returns(
+            daily, paths["adjusted_return_path"], FACTOR_MODEL, FACTOR_RETURN_MEASURE,
+        )
         daily = prepare_pattern_baseline_inputs(daily, winsor_limits={})
         daily = filter_pattern_baseline_sample(daily, regression_sample_spec=REGRESSION_SAMPLE_SPEC)
         if daily.empty:
@@ -1908,12 +1919,13 @@ def add_final_panel_features(
     return daily
 
 
-def write_factor_panel(daily, factor_path, output_path, model):
+def write_factor_panel(daily, factor_path, output_path, model, measure):
     """逐块补入50窗收益，核对两窗锚点，并按筛样后的公司日顺序写出。"""
     column_names = {
-        f"{model}_bhar_t{h}_w": f"chAdjreturn_t_tp{h}_Recall_w" for h in range(1, 51)
+        f"{model}_{measure}_t{h}_w": f"chAdjreturn_t_tp{h}_Recall_w"
+        for h in range(1, 51)
     }
-    anchor_columns = [f"{model}_bhar_t{h}_w" for h in BASELINE_HORIZONS]
+    anchor_columns = [f"{model}_{measure}_t{h}_w" for h in BASELINE_HORIZONS]
     baseline_columns = [column_names[column] for column in anchor_columns]
     non_return_columns = [column for column in daily if column not in baseline_columns]
     daily_keys = pd.MultiIndex.from_frame(daily[RECALL_DATE_KEYS])
@@ -1941,7 +1953,7 @@ def write_factor_panel(daily, factor_path, output_path, model):
             long_returns = chunk.loc[matched, list(column_names)].reset_index(drop=True)
             if np.isinf(long_returns.to_numpy()).any():
                 raise ValueError("50窗因子收益表存在无穷值。")
-            # 两种输出的累积乘积和读入精度可有浮点舍入差异。
+            # 两窗和50窗的累计计算及读入精度可有浮点舍入差异。
             if not np.allclose(
                 long_returns[anchor_columns].to_numpy(), baseline[baseline_columns].to_numpy(),
                 rtol=1e-6, atol=1e-8,
@@ -2029,7 +2041,11 @@ def write_final_panel(
         summary.update({
             "factor_model": FACTOR_MODEL,
             "factor_source": "国泰安" if RETURN_FILE == "国泰安官方" else "基础样本自算",
-            "factor_return_measure": "缩尾买入持有异常收益率",
+            "factor_return_measure": (
+                "缩尾累计异常收益率"
+                if FACTOR_RETURN_MEASURE == "car"
+                else "缩尾买入持有异常收益率"
+            ),
             "factor_full_return_path": str(full_path),
         })
         if output_path.exists() or summary_path.exists():
@@ -2040,7 +2056,9 @@ def write_final_panel(
         with TemporaryDirectory(dir=work_dir) as temp_dir:
             staged_panel = Path(temp_dir) / output_path.name
             staged_summary = Path(temp_dir) / summary_path.name
-            write_factor_panel(daily, full_path, staged_panel, FACTOR_MODEL)
+            write_factor_panel(
+                daily, full_path, staged_panel, FACTOR_MODEL, FACTOR_RETURN_MEASURE,
+            )
             save_summary(staged_summary, summary)
             output_path.hardlink_to(staged_panel)
             try:

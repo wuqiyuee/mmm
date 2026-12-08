@@ -72,7 +72,42 @@ qend = (
 stock_qend = pd.merge(
     monthly, qend, how='inner', on=['Stkcd','mdate','qdate'])
 
+# 按终止上市生效日筛选季末股票名单
+delist_path = (
+    Path('input/CSMAR')
+    / '公司文件(1990-12-10至2026-08-21)'
+    / 'TRD_Co.csv'
+)
 
+company_status = pd.read_csv(
+    delist_path,
+    usecols=['Stkcd', 'Markettype', 'Statco', 'Statdt'],
+    dtype={'Stkcd': 'string'},
+)
+
+# Statco = D 表示终止上市，Statdt 是状态变动日
+delist_dates = (
+    company_status.loc[
+        company_status['Markettype'].isin(A_share)
+        & company_status['Statco'].eq('D'),
+        ['Stkcd', 'Statdt'],
+    ]
+    .set_index('Stkcd', verify_integrity=True)['Statdt']
+)
+delist_dates = pd.to_datetime(delist_dates, format='%Y-%m-%d', errors='raise')
+if delist_dates.isna().any():
+    raise ValueError('公司文件中有终止上市日期缺失的沪深股票')
+
+# 从终止上市当期起剔除，保留退市前的历史记录
+delist_date = stock_qend['Stkcd'].map(delist_dates)
+delisted_at_qend = stock_qend['qdate'].ge(delist_date)
+
+# 半年末对应本项目使用的半年报和年报
+semiannual_end = stock_qend['qdate'].dt.month.isin([6, 12])
+n_removed = (delisted_at_qend & semiannual_end).sum()
+print(f'剔除期末已退市的股票 × 半年末：{n_removed:,} 组')
+
+stock_qend = stock_qend.loc[~delisted_at_qend].copy()
 
 
 # %%
@@ -586,11 +621,173 @@ if compare_institution_holdings:
 # Step 4：统一持股数量口径并聚合至机构层面
 # ==============================================================================
 
-# Step 4.1：检查重复持仓及异常记录
+# Step 4.1：清理异常持仓
 
-# Step 4.2：统一持股数量口径
+holdings_clean = holdings_a.loc[
+    holdings_a['Shares'].gt(0)
+    & holdings_a['FundCompanyID'].notna(),
+    ['FundID', 'FundCompanyID', 'Stkcd', 'rdate', 'Shares']
+].copy()
+
+print(f'清洗前持仓记录数：{len(holdings_a):,}')
+print(f'清洗后持仓记录数：{len(holdings_clean):,}')
+
+# Step 4.2：使用报告期末实际持股数量
+# IO使用与持仓同一时点、同一口径的实际股本
+# HHI和Breadth无需进行股数复权
+
 
 # Step 4.3：将基金持仓聚合至基金管理公司层面
+# 首先在基金层面汇总：
+fund_holdings = (
+    holdings_clean
+    .groupby(
+        ['FundID', 'FundCompanyID', 'Stkcd', 'rdate'],
+        as_index=False
+    )
+    .agg(Shares=('Shares', 'sum'))
+)
+# 再聚合至基金管理公司层面：
+company_holdings = (
+    fund_holdings
+    .groupby(
+        ['FundCompanyID', 'Stkcd', 'rdate'],
+        as_index=False
+    )
+    .agg(
+        Shares=('Shares', 'sum'),
+        NumFunds=('FundID', 'nunique')
+    )
+)
+# Step 4.4：构建 A 股持仓名单，并匹配两套相邻期进出标记
 
-# Step 4.4：匹配机构报告连续性及机构总数
+company_keys = ['FundCompanyID', 'rdate']
+
+# 当期至少持有一只沪深 A 股的管理公司，每家公司每期计一次
+company_ashare = (
+    company_holdings[company_keys]
+    .drop_duplicates()
+    .sort_values(company_keys)
+    .copy()
+)
+
+# 半年度编号，用来判断相邻两期是否都在持仓名单里
+company_ashare['period'] = (
+    company_ashare['rdate'].dt.year * 2
+    + company_ashare['rdate'].dt.month.eq(12).astype(int)
+)
+period_by_company = company_ashare.groupby('FundCompanyID')['period']
+
+company_ashare['first_ashare'] = (
+    company_ashare['period'] - period_by_company.shift(1)
+).ne(1)
+
+company_ashare['last_ashare'] = (
+    period_by_company.shift(-1) - company_ashare['period']
+).ne(1)
+
+# 公告口径沿用第 2 步的进出标记，持仓口径用上面新算的标记
+holdings = company_holdings.merge(
+    company_report[company_keys + ['first_report', 'last_report']],
+    on=company_keys,
+    how='left',
+    validate='many_to_one',
+).merge(
+    company_ashare[company_keys + ['first_ashare', 'last_ashare']],
+    on=company_keys,
+    how='left',
+    validate='many_to_one',
+)
+
+# %%
+# Step 5.1：计算个股持股统计量和两套持股广度
+
+holdings['shares_sq'] = holdings['Shares'] ** 2
+
+io_metrics = holdings.groupby(['Stkcd', 'rdate'], as_index=False).agg(
+    numowners=('FundCompanyID', 'nunique'),       # 持有该股的管理公司数
+    newinst_report=('first_report', 'sum'),      # 持有该股且上期不在公告名单
+    oldinst_report=('last_report', 'sum'),       # 持有该股且下期不在公告名单
+    newinst_ashare=('first_ashare', 'sum'),       # 持有该股且上期不在持仓名单
+    oldinst_ashare=('last_ashare', 'sum'),        # 持有该股且下期不在持仓名单
+    io_total=('Shares', 'sum'),                  # 公募基金合计持股数
+    io_ss=('shares_sq', 'sum'),                  # 管理公司持股数平方和
+)
+
+# 每个报告期分别计算两套分母
+period_counts = pd.concat(
+    [
+        company_report.groupby('rdate')['FundCompanyID']
+        .nunique().rename('numinst_report'),
+        company_ashare.groupby('rdate')['FundCompanyID']
+        .nunique().rename('numinst_ashare'),
+    ],
+    axis=1,
+).reset_index()
+
+# 只使用有 A 股持仓数据覆盖的报告期
+period_counts = period_counts.loc[period_counts['numinst_ashare'].gt(0)]
+
+# 用行情表补齐股票有行情、但当期没有观察到公募持仓的组合
+stock_periods = (
+    stock_qend[['Stkcd', 'qdate']]
+    .rename(columns={'qdate': 'rdate'})
+    .drop_duplicates()
+    .merge(period_counts, on='rdate', how='inner', validate='many_to_one')
+)
+
+zero_cols = [
+    'numowners', 'newinst_report', 'oldinst_report',
+    'newinst_ashare', 'oldinst_ashare', 'io_total', 'io_ss',
+]
+
+io_metrics = (
+    stock_periods.merge(
+        io_metrics,
+        on=['Stkcd', 'rdate'],
+        how='left',
+        validate='one_to_one',
+    )
+    .sort_values(['Stkcd', 'rdate'])
+    .reset_index(drop=True)
+)
+# 标记该股票在当期未匹配到通过筛选的公募基金正持仓
+io_metrics['io_missing'] = io_metrics['numowners'].isna()
+
+# 为持股广度计算补齐零持仓
+io_metrics[zero_cols] = io_metrics[zero_cols].fillna(0)
+
+# 只有相邻两个半年末都在股票面板里，才计算广度变化
+period = (
+    io_metrics['rdate'].dt.year * 2
+    + io_metrics['rdate'].dt.month.eq(12).astype(int)
+)
+consecutive = period.groupby(io_metrics['Stkcd']).diff().eq(1)
+
+for suffix in ['ashare', 'report']:
+    numinst = io_metrics[f'numinst_{suffix}']
+    numowners = io_metrics['numowners']
+
+    io_metrics[f'breadth_{suffix}'] = numowners / numinst
+
+    # 两期都在该口径名单内的公司中，本期和上期各有多少家持有该股
+    current_holders = numowners - io_metrics[f'newinst_{suffix}']
+    previous_holders = (
+        numowners - io_metrics[f'oldinst_{suffix}']
+    ).groupby(io_metrics['Stkcd']).shift(1)
+
+    # 用上一期该口径的全部管理公司数作分母
+    previous_numinst = numinst.groupby(io_metrics['Stkcd']).shift(1)
+    io_metrics[f'dbreadth_{suffix}'] = (
+        (current_holders - previous_holders) / previous_numinst
+    ).where(consecutive)
+
+# Step 5.2：计算机构持股集中度（HHI）
+
+io_metrics['ioc_hhi'] = (
+    io_metrics['io_ss']
+    / io_metrics['io_total'].pow(2)
+).where(io_metrics['io_total'].gt(0))
+
+
 # %%

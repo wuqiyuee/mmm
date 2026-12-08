@@ -248,3 +248,68 @@ def adjust_shares(holdings_v2):
         subset=['permno', 'rdate', 'mgrno']
     )
     return holdings
+
+
+######################################
+# Step 5                             #
+# Calculate Institutional Measures   #
+# At Security Level                  #
+######################################
+
+
+def io_measures(holdings):
+    holdings = holdings[holdings['shares_adj'] > 0]# 仅保留正持仓
+
+    # Number of Owners
+    io_numowners = (# 按照股票和报告期进行分组，然后统计每组有多少条非缺失的持仓记录，得到 io_numowners 表。
+        holdings.groupby(['permno', 'rdate'])['shares_adj']
+        .count()
+        .reset_index()
+        .rename(columns={'shares_adj': 'numowners'})
+    )
+
+    # Number of Institutions 计算全部报告机构的数量
+    io_numinst = (
+        holdings.groupby(['permno', 'rdate'])['NumInst']
+        .max()
+        .reset_index()
+        .rename(columns={'NumInst': 'numinst'})
+    )
+
+    # New Old Institutions and Total Shares held by institutions
+    io_total = (
+        holdings.groupby(['permno', 'rdate'])[
+            ['first_report', 'last_report', 'shares_adj']# 对这三个字段按照股票和报告期分组求和
+        ]
+        .sum()
+        .reset_index()
+        .rename(
+            columns={
+                'first_report': 'newinst',
+                'last_report': 'oldinst',
+                'shares_adj': 'io_total',
+            }
+        )
+    )
+
+    # USS 计算机构持股数量的平方和
+    tmp = holdings[['permno', 'rdate', 'shares_adj']].copy()
+    tmp['shares_adj2'] = tmp['shares_adj'] ** 2
+    io_uss = (
+        tmp.groupby(['permno', 'rdate'])['shares_adj2']
+        .sum()
+        .reset_index()
+        .rename(columns={'shares_adj2': 'io_ss'})
+    )
+
+    # combine various metrics together 合并前面得到的四张表
+    io_metrics = pd.merge(
+        io_numowners, io_numinst, how='inner', on=['permno', 'rdate']
+    )
+    io_metrics = pd.merge(
+        io_metrics, io_total, how='inner', on=['permno', 'rdate']
+    )
+    io_metrics = pd.merge(
+        io_metrics, io_uss, how='inner', on=['permno', 'rdate']
+    )
+    return io_metrics
