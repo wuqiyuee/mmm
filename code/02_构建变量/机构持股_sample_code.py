@@ -313,3 +313,295 @@ def io_measures(holdings):
         io_metrics, io_uss, how='inner', on=['permno', 'rdate']
     )
     return io_metrics
+
+
+# Run Steps 3-5 one report year at a time and stack the security-level
+# measures. Each (permno, rdate) group falls within a single report year,
+# so the result is the same as processing all holdings at once.
+io_metrics_list = [] # 用于存储每一个年度计算完成的个股机构持股统计表
+for yr in sorted(fst_vint.rdate.dt.year.unique()):# 遍历所有报告年份，依次执行 Step 3–5
+    holdings_v2 = extract_holdings(fst_vint[fst_vint.rdate.dt.year == yr])
+    holdings = adjust_shares(holdings_v2)
+    io_metrics_list.append(io_measures(holdings))
+
+io_metrics = pd.concat(io_metrics_list, ignore_index=True)# 将所有年度结果纵向拼接
+print(# 输出样本统计信息
+    f'{len(io_metrics):,} security-quarter records, '
+    f'{io_metrics.rdate.min():%b %Y} - {io_metrics.rdate.max():%b %Y}'
+)
+
+
+# Calculate IO DBreadth and Concentration Metrics
+
+# 机构持股集中度 HHI
+io_metrics['ioc_hhi'] = io_metrics['io_ss'] / (io_metrics['io_total'] ** 2)
+
+# numowners	当期持有该股票的机构数量
+# oldinst	当期持有该股票，但下一期退出报告样本的机构数量
+# d_owner	当期持有该股票且下一期仍在报告样本中的机构数量
+io_metrics['d_owner'] = io_metrics['numowners'] - io_metrics['oldinst']
+io_metrics = io_metrics.sort_values(['permno', 'rdate'])
+
+# Create lag_numinst and lag_d_owner for breadth calculation
+# 获取上一期机构统计量
+io_metrics['lag_numinst'] = io_metrics.groupby(['permno'])[
+    'numinst'
+].shift(1)
+io_metrics['lag_d_owner'] = io_metrics.groupby(['permno'])[
+    'd_owner'
+].shift(1)
+
+# Calculate change in breadth (dbreath)计算持股广度变化
+io_metrics['dbreadth'] = (
+    (io_metrics['numowners'] - io_metrics['newinst'])
+    - io_metrics['lag_d_owner']
+) / io_metrics['lag_numinst']
+
+# Keep only relevant columns 保留最终需要的字段
+io_metrics = io_metrics[
+    ['permno', 'rdate', 'numowners', 'io_total', 'ioc_hhi', 'dbreadth']
+]
+
+
+######################################
+# Step 6                             #
+# Add CRSP Market Data to Holdings   #
+# At Calendar Quarter End            #
+######################################
+
+# Note: a right join is necessary to indentify common stocks
+# with no 13F data
+io_ts = pd.merge(# 合并机构持股表与行情表
+    io_metrics,
+    crsp_qend[['permno', 'qdate', 'p', 'tso', 'me']],
+    how='right',
+    left_on=['permno', 'rdate'],
+    right_on=['permno', 'qdate'],
+)
+io_ts = io_ts.sort_values(['permno', 'rdate'])
+
+# keep only records with tso>0 剔除总股本异常的股票，仅保留总股本>0的观测值
+io_ts = io_ts[io_ts['tso'] > 0]
+io_ts['ior'] = (io_ts['io_total'] / io_ts['tso']).fillna(0)# 计算机构持股比例 IOR
+io_ts['io_missing'] = np.where(io_ts['rdate'].isna(), 1, 0)# 标记没有机构持仓记录的股票
+io_ts['io_g1'] = np.where(io_ts['ior'] > 1, 1, 0)# 标记机构持股比例超过 100% 的异常记录
+
+# fill in missing rdate with valid qdate
+io_ts['rdate'] = np.where(# 补全报告期日期
+    io_ts['rdate'].isna(), io_ts['qdate'], io_ts['rdate']
+)
+
+######################################
+# Step 7                             #
+# Final Table and Plotting           #
+######################################
+
+# Sanity check for duplicates 检查重复记录并排序
+io_ts = io_ts.drop_duplicates(subset=['rdate', 'permno']).sort_values(
+    ['rdate', 'permno']
+)
+
+# Calculate summary statistics
+
+# ncomps - # of Common Stock Securities in CRSP
+# ncomps_no13f - # of Stocks in CRSP without 13F Data
+# 计算每个报告期的基础统计量
+io_stats = (
+    io_ts.groupby(['rdate'])# 只按照 rdate 分组，不再按照股票代码分组。
+    .agg({'ior': 'count', 'io_missing': 'sum', 'io_g1': 'sum'})
+    .reset_index()
+    .rename(
+        columns={
+            'ior': 'ncomps',# 当期具有有效 IOR 的股票总数
+            'io_missing': 'ncomps_no13f',# 当期未匹配到 13F 持股记录的股票数量
+            'io_g1': 'sum_io_g1',# 	当期机构持股比例超过 100% 的股票数量
+        }
+    )
+)
+
+# Medians 计算每个报告期的中位数
+io_median = (
+    io_ts.groupby(['rdate'])[['ior', 'ioc_hhi', 'io_missing']]
+    .median()
+    .reset_index()
+) # 作者计算的是每个报告期内所有股票的横截面中位数。
+# - IOR 的中位数包含补零的股票。
+# - HHI 的中位数自动忽略缺失值，因此只根据有实际持仓记录的股票计算。
+
+# Combine statistics in one df 合并两张统计表
+io_stats = pd.merge(io_stats, io_median, how='inner', on='rdate')
+
+# fraction of companies without 13f 当期未匹配到机构持仓的股票数/当期有效股票总数
+io_stats['io_missing'] = io_stats['ncomps_no13f'] / io_stats['ncomps']
+
+# fraction of companies with IOR > 1 当期IOR超过100%的股票比例
+io_stats['io_g1'] = io_stats['sum_io_g1'] / io_stats['ncomps']
+io_stats = io_stats.drop('sum_io_g1', axis=1)
+
+
+# Time series of IO statistics of US common stocks
+STATS = [ # 定义需要绘制的变量
+    ('ior', 'ior: median IO ratio', '#2a78d6'),
+    ('io_missing', 'io_missing: share without 13F data', '#eb6834'),
+    ('ioc_hhi', 'ioc_hhi: median ownership concentration', '#1baf7a'),
+    ('io_g1', 'io_g1: share with IO ratio above 1', '#eda100'),
+]
+
+# 创建画布并循环绘制折线
+fig = go.Figure()
+for col, label, color in STATS:
+    fig.add_trace(
+        go.Scatter(
+            x=io_stats['rdate'],
+            y=io_stats[col],
+            name=label,
+            mode='lines',
+            line=dict(color=color, width=2),
+            hovertemplate='%{y:.3f}<extra>' + col + '</extra>',
+        )
+    )
+
+# 设置图形格式
+fig.update_layout(
+    title=dict(
+        text='Time Series of IO Statistics of US Common Stocks'
+        '<br><sup style="color:#52514e">Median Statistics, '
+        f'{io_stats.rdate.min():%b %Y}\u2013{io_stats.rdate.max():%b %Y}'
+        '</sup>',
+        x=0,
+        xanchor='left',
+    ),
+    template='plotly_white',
+    height=560,
+    margin=dict(l=70, r=40, t=90, b=150),
+    font=dict(
+        family='Inter, system-ui, sans-serif', size=13, color='#0b0b0b'
+    ),
+    paper_bgcolor='#fcfcfb',
+    plot_bgcolor='#fcfcfb',
+    hovermode='x unified',
+    legend=dict(orientation='h', x=0, y=-0.18, yanchor='top'),
+    xaxis=dict(
+        title='Report Date',
+        showgrid=False,
+        ticks='outside',
+        tickcolor='#c3c2b7',
+        linecolor='#c3c2b7',
+        range=[io_stats.rdate.min(), io_stats.rdate.max()],
+    ),
+    yaxis=dict(gridcolor='#ecebe7', zeroline=False),
+)
+fig.show()
+
+
+######################################
+# Step 8                             #
+# IO Trends by Size Portfolios       #
+######################################
+
+io_bucket = io_ts # 创建市值分组使用的数据表
+
+# Assign stocks into quintiles at each quarter based on market cap
+# Exclude Companies with Missing Mktcap Info at Quarter End
+# 每个报告期按市值进行五分组
+io_bucket['bucket'] = io_bucket.groupby('rdate')['me'].transform(
+    lambda x: pd.qcut(x, 5, labels=False)
+)
+io_bucket['bucket'] = io_bucket['bucket'] + 1
+
+# Censor ior at maximum 100% 将IOR的最大值限制在100%
+io_bucket['ior'] = np.where(io_bucket['ior'] > 1, 1, io_bucket['ior'])
+
+# Caculate IO Mean by Size Bucket 计算每个市值组的平均持股比例
+io_bucket_mean = (
+    io_bucket.groupby(['rdate', 'bucket'])['ior'].mean().reset_index()
+)
+
+# Transpose df for plotting 将长表转换为宽表
+io_bucket_ts = io_bucket_mean.pivot(
+    index='rdate', columns='bucket', values='ior'
+).reset_index()
+io_bucket_ts = io_bucket_ts.rename(
+    columns={
+        1.0: 'IOR 1 Small',
+        2.0: 'IOR 2',
+        3.0: 'IOR 3',
+        4.0: 'IOR 4',
+        5.0: 'IOR 5 Large',
+    }
+)
+
+# Plot Time Series of IO Ratio by Size Quintiles
+# size quintiles on a sequential scale: small (light) to large (dark)
+QUINTS = [ # 设置五个市值组的绘图颜色
+    ('IOR 1 Small', '#86b6ef'),
+    ('IOR 2', '#5598e7'),
+    ('IOR 3', '#2a78d6'),
+    ('IOR 4', '#1c5cab'),
+    ('IOR 5 Large', '#104281'),
+]
+
+# end labels: nudge apart labels whose values are within 3 points
+# 处理折线末端的标签
+ends = {col: io_bucket_ts[col].dropna().iloc[-1] for col, _ in QUINTS}
+shift = {col: 0 for col in ends}
+order = sorted(ends, key=ends.get)
+for lo, hi in zip(order, order[1:]):
+    if ends[hi] - ends[lo] < 0.03:
+        shift[lo] -= 7
+        shift[hi] += 7
+
+fig = go.Figure()
+for col, color in QUINTS:
+    fig.add_trace(
+        go.Scatter(
+            x=io_bucket_ts['rdate'],
+            y=io_bucket_ts[col],
+            name=col,
+            mode='lines',
+            line=dict(color=color, width=2),
+            hovertemplate='%{y:.1%}<extra>' + col + '</extra>',
+        )
+    )
+    fig.add_annotation(
+        x=io_bucket_ts['rdate'].iloc[-1],
+        y=ends[col],
+        text=f'<b>{col.split()[1]}</b> {ends[col]:.0%}',
+        showarrow=False,
+        xanchor='left',
+        xshift=8,
+        yshift=shift[col],
+        font=dict(size=12, color='#0b0b0b'),
+    )
+fig.update_layout(
+    title=dict(
+        text='Time Series of IO Ratio - by Size Buckets'
+        '<br><sup style="color:#52514e">Mean IO ratio within each '
+        'market-cap quintile (censored at 100%), '
+        f'{io_bucket_ts.rdate.min():%b %Y}\u2013'
+        f'{io_bucket_ts.rdate.max():%b %Y}'
+        '</sup>',
+        x=0,
+        xanchor='left',
+    ),
+    template='plotly_white',
+    height=560,
+    margin=dict(l=70, r=90, t=90, b=150),
+    font=dict(
+        family='Inter, system-ui, sans-serif', size=13, color='#0b0b0b'
+    ),
+    paper_bgcolor='#fcfcfb',
+    plot_bgcolor='#fcfcfb',
+    hovermode='x unified',
+    legend=dict(orientation='h', x=0, y=-0.18, yanchor='top'),
+    xaxis=dict(
+        title='Report Date',
+        showgrid=False,
+        ticks='outside',
+        tickcolor='#c3c2b7',
+        linecolor='#c3c2b7',
+        range=[io_bucket_ts.rdate.min(), io_bucket_ts.rdate.max()],
+    ),
+    yaxis=dict(tickformat='.0%', gridcolor='#ecebe7', zeroline=False),
+)
+fig.show()

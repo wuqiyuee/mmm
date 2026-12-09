@@ -7,7 +7,7 @@ from pathlib import Path
 import plotly.graph_objects as go # 导入 Plotly 的图表对象模块，用于创建交互式图表
 import plotly.io as pio # 导入 Plotly 的输入输出管理模块
 import zipfile # 用于解压文件
-pio.renderers.default = 'notebook_connected' # 设置 Plotly 图表的默认渲染方式
+pio.renderers.default = 'vscode'  # 由 VS Code 的图表扩展显示
 
 import os
 
@@ -790,4 +790,407 @@ io_metrics['ioc_hhi'] = (
 ).where(io_metrics['io_total'].gt(0))
 
 
+# %%
+### Step 6：匹配股票行情数据并计算机构持股比例（IOR）
+
+# Step 6.1：反推A股总股本
+stock_qend = stock_qend.copy()
+
+stock_qend['tso'] = (
+    stock_qend['total_size'] * 1e6
+    / stock_qend['Clsprc']
+).where(stock_qend['Clsprc'].gt(0))
+
+# Step 6.2：匹配报告期末股票行情
+io_ts = io_metrics.merge(
+    stock_qend[
+        ['Stkcd', 'qdate', 'Trddt',
+         'Clsprc', 'tso', 'total_size']
+    ].rename(columns={'qdate': 'rdate'}),
+    on=['Stkcd', 'rdate'],
+    how='left',
+    validate='one_to_one'
+).sort_values(['Stkcd', 'rdate'])
+
+# Step 6.3：保留有效总股本的记录
+io_ts = io_ts.loc[io_ts['tso'].gt(0)].copy()
+
+# 计算公募基金持股比例
+io_ts['ior'] = io_ts['io_total'] / io_ts['tso']
+
+# 标记持股比例超过100%的异常记录
+io_ts['io_g1'] = io_ts['ior'].gt(1).astype(int)
+
+# %%
+# Step 7：基金管理公司持股指标的描述性统计与结果展示
+# 机构识别单位：基金管理公司（FundCompanyID）
+# 持仓定义：同一基金管理公司旗下公募基金持仓的加总
+
+# Step 7.1：检查重复记录并排序
+assert not io_ts.duplicated(['rdate', 'Stkcd']).any()
+
+io_ts = io_ts.sort_values(
+    ['rdate', 'Stkcd']
+).reset_index(drop=True)
+
+
+# Step 7.2：计算每个报告期的横截面统计量
+io_stats = (
+    io_ts.groupby('rdate', as_index=False)
+    .agg(
+        # 样本数量
+        ncomps=('ior', 'count'),
+        ncomps_noholding=('io_missing', 'sum'),
+        sum_io_g1=('io_g1', 'sum'),
+
+        # 基金管理公司持股比例和集中度中位数
+        ior=('ior', 'median'),
+        ioc_hhi=('ioc_hhi', 'median'),
+
+        # 两套持股广度中位数
+        breadth_report=('breadth_report', 'median'),
+        breadth_ashare=('breadth_ashare', 'median'),
+
+        # 两套持股广度变化中位数
+        dbreadth_report=('dbreadth_report', 'median'),
+        dbreadth_ashare=('dbreadth_ashare', 'median'),
+    )
+)
+
+
+# Step 7.3：计算数据覆盖与异常值比例
+io_stats['io_missing'] = (
+    io_stats['ncomps_noholding'] / io_stats['ncomps']
+)
+
+io_stats['io_g1'] = (
+    io_stats['sum_io_g1'] / io_stats['ncomps']
+)
+
+io_stats = io_stats.drop(columns=['sum_io_g1'])
+
+
+# Step 7.4：基金管理公司持股统计指标的时间序列
+# 持股比例、持股集中度、持仓未匹配比例及异常持股比例
+
+STATS = [
+    ('ior', '持股比例中位数（IOR）', '#2a78d6'),
+    ('io_missing', '未观察到机构持仓的股票占比（IO Missing）', '#eb6834'),
+    ('ioc_hhi', '持股集中度中位数（HHI）', '#1baf7a'),
+    ('io_g1', '机构持股比例超过100%的股票占比（IOR > 1）', '#eda100'),
+]
+
+fig = go.Figure()
+
+for col, label, color in STATS:
+    fig.add_trace(
+        go.Scatter(
+            x=io_stats['rdate'],
+            y=io_stats[col],
+            name=label,
+            mode='lines',
+            line=dict(color=color, width=2),
+            hovertemplate=label + '：%{y:.3f}<extra></extra>',
+        )
+    )
+
+fig.update_layout(
+    title=dict(
+        text='中国A股基金管理公司持股统计指标（IO Statistics）'
+        '<br><sup>'
+        f'{io_stats.rdate.min():%Y年%m月}–{io_stats.rdate.max():%Y年%m月}'
+        ' | 持仓为旗下公募基金持仓加总'
+        '</sup>',
+        x=0,
+        xanchor='left',
+    ),
+    template='plotly_white',
+    height=560,
+    margin=dict(l=70, r=40, t=90, b=150),
+    font=dict(
+        family='PingFang SC, Arial, sans-serif',
+        size=13
+    ),
+    hovermode='x unified',
+    legend=dict(
+        orientation='h',
+        x=0,
+        y=-0.18,
+        yanchor='top'
+    ),
+    xaxis=dict(
+        title='报告期末（Report Date）',
+        showgrid=False,
+        range=[
+            io_stats.rdate.min(),
+            io_stats.rdate.max()
+        ],
+    ),
+    yaxis=dict(
+        title='指标数值',
+        gridcolor='#ecebe7',
+        zeroline=False
+    ),
+)
+
+fig.show()
+
+
+# Step 7.5：基金管理公司持股广度（Breadth）中位数对比
+# 公告机构口径 vs A股持仓机构口径
+
+fig_breadth = go.Figure()
+
+for col, label, color in [
+    ('breadth_report', '公告机构口径（Breadth）', '#2a78d6'),
+    ('breadth_ashare', 'A股持仓机构口径（Breadth）', '#eb6834'),
+]:
+    fig_breadth.add_trace(
+        go.Scatter(
+            x=io_stats['rdate'],
+            y=io_stats[col],
+            name=label,
+            mode='lines',
+            line=dict(color=color, width=2),
+            hovertemplate=label + '：%{y:.2%}<extra></extra>',
+        )
+    )
+
+fig_breadth.update_layout(
+    title=dict(
+        text='中国A股基金管理公司持股广度中位数（Breadth）'
+        '<br><sup>公告机构口径 vs A股持仓机构口径</sup>',
+        x=0,
+        xanchor='left',
+    ),
+    template='plotly_white',
+    font=dict(
+        family='PingFang SC, Arial, sans-serif',
+        size=13
+    ),
+    hovermode='x unified',
+    xaxis_title='报告期末（Report Date）',
+    yaxis=dict(
+        title='持股广度（Breadth）',
+        tickformat='.1%'
+    ),
+)
+
+fig_breadth.show()
+
+
+# Step 7.6：基金管理公司持股广度变化（DBreadth）中位数对比
+# 公告机构口径 vs A股持仓机构口径
+
+fig_dbreadth = go.Figure()
+
+for col, label, color in [
+    ('dbreadth_report', '公告机构口径（DBreadth）', '#2a78d6'),
+    ('dbreadth_ashare', 'A股持仓机构口径（DBreadth）', '#eb6834'),
+]:
+    fig_dbreadth.add_trace(
+        go.Scatter(
+            x=io_stats['rdate'],
+            y=io_stats[col],
+            name=label,
+            mode='lines',
+            line=dict(color=color, width=2),
+            hovertemplate=label + '：%{y:.2%}<extra></extra>',
+        )
+    )
+
+fig_dbreadth.update_layout(
+    title=dict(
+        text='中国A股基金管理公司持股广度变化中位数（DBreadth）'
+        '<br><sup>公告机构口径 vs A股持仓机构口径</sup>',
+        x=0,
+        xanchor='left',
+    ),
+    template='plotly_white',
+    font=dict(
+        family='PingFang SC, Arial, sans-serif',
+        size=13
+    ),
+    hovermode='x unified',
+    xaxis_title='报告期末（Report Date）',
+    yaxis=dict(
+        title='持股广度变化（DBreadth）',
+        tickformat='.1%'
+    ),
+)
+
+fig_dbreadth.add_hline(y=0, line_dash='dash')
+
+fig_dbreadth.show()
+
+
+# %%
+# Step 8：不同市值组的基金管理公司持股比例（IOR）
+
+io_bucket = io_ts.copy()
+
+# Step 8.1：每个半年度报告期按股票总市值划分五组
+
+io_bucket = io_bucket.loc[
+    io_bucket['total_size'].gt(0)
+].copy()# 额外要求总市值大于0，同时排除了市值缺失的股票
+
+io_bucket['bucket'] = (
+    io_bucket.groupby('rdate')['total_size']
+    .transform(lambda x: pd.qcut(x, 5, labels=False))
+    + 1
+)
+
+# Step 8.2：将持股比例上限设为100%（但是我们其实之前已经检查过没有超过100%，所以这步执行后不会有任何变化）
+io_bucket['ior'] = io_bucket['ior'].clip(upper=1)
+
+# Step 8.3：计算每个报告期各市值组的等权平均持股比例
+
+io_bucket_mean = (
+    io_bucket.groupby(['rdate', 'bucket'])['ior']
+    .mean()
+    .reset_index()
+)
+
+
+# Step 8.4：将市值分组持股比例转换为宽表
+
+io_bucket_ts = io_bucket_mean.pivot(
+    index='rdate',
+    columns='bucket',
+    values='ior'
+).reset_index()
+
+io_bucket_ts = io_bucket_ts.rename(
+    columns={
+        1: 'IOR 1 Small',
+        2: 'IOR 2',
+        3: 'IOR 3',
+        4: 'IOR 4',
+        5: 'IOR 5 Large',
+    }
+)
+
+
+# Step 8.5：不同市值组的基金管理公司平均持股比例（IOR）
+
+QUINTS = [
+    ('IOR 1 Small', 'Q1：小市值组', '#86b6ef'),
+    ('IOR 2', 'Q2：较小市值组', '#5598e7'),
+    ('IOR 3', 'Q3：中等市值组', '#2a78d6'),
+    ('IOR 4', 'Q4：较大市值组', '#1c5cab'),
+    ('IOR 5 Large', 'Q5：大市值组', '#104281'),
+]
+
+# 提取各组最后一期的有效IOR
+ends = {
+    col: io_bucket_ts[col].dropna().iloc[-1]
+    for col, _, _ in QUINTS
+}
+
+# 调整末端标签的位置，避免文字重叠
+shift = {col: 0 for col in ends}
+
+order = sorted(ends, key=ends.get)
+
+for lo, hi in zip(order, order[1:]):
+    if ends[hi] - ends[lo] < 0.005:
+        shift[lo] -= 12
+        shift[hi] += 12
+
+# 创建画布
+fig_size = go.Figure()
+
+for col, label, color in QUINTS:
+
+    # 绘制各市值组的持股比例时间序列
+    fig_size.add_trace(
+        go.Scatter(
+            x=io_bucket_ts['rdate'],
+            y=io_bucket_ts[col],
+            name=label,
+            mode='lines',
+            line=dict(color=color, width=2),
+            hovertemplate=label + '：%{y:.2%}<extra></extra>',
+        )
+    )
+
+    # 添加折线末端的数值标签
+    fig_size.add_annotation(
+        x=io_bucket_ts.loc[
+            io_bucket_ts[col].notna(), 'rdate'
+        ].iloc[-1],
+        y=ends[col],
+        text=f'<b>Q{col.split()[1]}</b> {ends[col]:.2%}',
+        showarrow=False,
+        xanchor='left',
+        xshift=8,
+        yshift=shift[col],
+        font=dict(size=12, color='#0b0b0b'),
+    )
+
+# 设置图形格式
+fig_size.update_layout(
+    title=dict(
+        text='中国A股不同市值组的基金管理公司平均持股比例（IOR）'
+        '<br><sup>'
+        '每个报告期按总市值五分组，组内等权平均 | '
+        f'{io_bucket_ts.rdate.min():%Y年%m月}–'
+        f'{io_bucket_ts.rdate.max():%Y年%m月}'
+        '</sup>',
+        x=0,
+        xanchor='left',
+    ),
+    template='plotly_white',
+    height=560,
+    margin=dict(l=70, r=110, t=90, b=150),
+    font=dict(
+        family='PingFang SC, Arial, sans-serif',
+        size=13,
+        color='#0b0b0b'
+    ),
+    paper_bgcolor='#fcfcfb',
+    plot_bgcolor='#fcfcfb',
+    hovermode='x unified',
+    legend=dict(
+        orientation='h',
+        x=0,
+        y=-0.18,
+        yanchor='top'
+    ),
+    xaxis=dict(
+        title='报告期末（Report Date）',
+        showgrid=False,
+        ticks='outside',
+        tickcolor='#c3c2b7',
+        linecolor='#c3c2b7',
+        range=[
+            io_bucket_ts.rdate.min(),
+            io_bucket_ts.rdate.max()
+        ],
+    ),
+    yaxis=dict(
+        title='平均持股比例（IOR）',
+        tickformat='.0%',
+        gridcolor='#ecebe7',
+        zeroline=False
+    ),
+)
+
+# 调整横坐标标题和图例的位置
+fig_size.update_layout(
+    height=650,
+    margin=dict(l=70, r=120, t=90, b=170),
+    legend=dict(
+        orientation='h',
+        x=0,
+        y=-0.28,
+        yanchor='top'
+    ),
+    xaxis=dict(
+        title_standoff=15
+    )
+)
+
+fig_size.show()
 # %%
