@@ -367,7 +367,7 @@ def filter_supply_chain_pairs(mm_key, supply_chain_path):
 
     print("供应链过滤后公司对记录数：", len(mm_key))
 
-    return mm_key
+    return mm_key, vertical_pairs
 
 
 def filter_analyst_overlap_pairs(
@@ -416,6 +416,8 @@ def filter_analyst_overlap_pairs(
             "StkcdRecall",
             "same_analyst_overlap",
             "n_common_analysts",
+            "lookback_days",
+            "id_mode",
         ],
         dtype={
             "Stkcd": "string",
@@ -439,7 +441,7 @@ def filter_analyst_overlap_pairs(
     )
 
     mm_key = mm_key.merge(
-        analyst_overlap,
+        analyst_overlap.drop(columns=["lookback_days", "id_mode"]),
         on=["Annodt", "Stkcd", "StkcdRecall"],
         how="left",
         validate="m:1",
@@ -477,7 +479,7 @@ def filter_analyst_overlap_pairs(
 
     print("分析师过滤后公司对记录数：", len(mm_key))
 
-    return mm_key
+    return mm_key, analyst_overlap
 
 
 def apply_pair_filters(mm, mm_key):
@@ -625,10 +627,77 @@ def merge_current_cue_sue(mm, sue_path):
     return mm
 
 
-def write_candidate_pairs(root: Path, mm: pd.DataFrame) -> dict:
+def verify_candidate_pairs(mm, original_keys, vertical_pairs, analyst_overlap):
+    """将最终表还原到自然公告日，逐条核对原始公司对的去留。"""
+    event_keys = ["Stkcd", "event_Trddt", "StkcdRecall"]
+    pair_keys = ["Annodt", "Stkcd", "StkcdRecall"]
+    supply_keys = ["yearCue", "Stkcd", "StkcdRecall"]
+    required = event_keys + ["Annodt", "sourceAnnodts", "lag1CueReportSources"]
+    missing = set(required) - set(mm.columns)
+    if missing or mm.empty or mm.duplicated(event_keys).any():
+        raise ValueError(f"候选表为空、事件键重复或缺少必要字段 {sorted(missing)}，禁止保存。")
+    if vertical_pairs is None or analyst_overlap is None:
+        raise ValueError("缺少供应链或共同分析师筛选依据，禁止保存。")
+    if analyst_overlap.empty or not (
+        analyst_overlap["lookback_days"].eq(ANALYST_LOOKBACK_DAYS)
+        & analyst_overlap["id_mode"].eq(ANALYST_ID_MODE)
+        & analyst_overlap["same_analyst_overlap"].eq(1)
+        & analyst_overlap["n_common_analysts"].gt(0)
+    ).fillna(False).all():
+        raise ValueError("共同分析师明细为空、覆盖标记异常或与设定口径不符，禁止保存。")
+
+    sources = mm["sourceAnnodts"]
+    if sources.isna().any() or not sources.str[:10].eq(mm["Annodt"].dt.strftime("%Y-%m-%d")).all():
+        raise ValueError("原始公告日期来源缺失或与公告日不符，禁止保存。")
+    actual = mm[event_keys + ["Annodt"]].copy()
+    multiple = sources.str.contains("|", regex=False)
+    if multiple.any():
+        expanded = mm.loc[multiple, event_keys].copy()
+        expanded["Annodt"] = sources.loc[multiple].str.split("|", regex=False)
+        expanded = expanded.explode("Annodt")
+        expanded["Annodt"] = pd.to_datetime(expanded["Annodt"], format="%Y-%m-%d")
+        actual = pd.concat([actual.loc[~multiple], expanded], ignore_index=True)
+
+    check = original_keys.merge(
+        actual, on=event_keys + ["Annodt"], how="outer", indicator=True, validate="1:1"
+    )
+    check["yearCue"] = check["Annodt"].dt.year
+    check = check.merge(vertical_pairs, on=supply_keys, how="left", validate="m:1")
+    check = check.merge(
+        analyst_overlap[pair_keys + ["same_analyst_overlap"]],
+        on=pair_keys, how="left", validate="m:1",
+    )
+    supply = check["vertical_related"].notna()
+    analyst = check["same_analyst_overlap"].notna()
+    excluded = supply | (analyst & DROP_ANALYST_OVERLAP)
+    retained = check["_merge"].ne("left_only")
+    unexpected = retained & (excluded | check["_merge"].eq("right_only"))
+    lost = ~retained & ~excluded
+    if unexpected.any() or lost.any():
+        raise ValueError(
+            f"公司对核验失败，多保留 {unexpected.sum()} 条，误删 {lost.sum()} 条，"
+            f"供应链残留 {(retained & supply).sum()} 条，共同分析师保留 {(retained & analyst).sum()} 条，禁止保存。"
+        )
+    return {
+        "input_rows": len(original_keys),
+        "supply_chain_removed": int(supply.sum()),
+        "analyst_matches": int(analyst.sum()),
+        "both_matches": int((supply & analyst).sum()),
+        "analyst_removed_after_supply": int((analyst & ~supply & excluded).sum()),
+        "filtered_rows": int(retained.sum()),
+        "merged_natural_date_rows": len(actual) - len(mm),
+        "supply_chain_remaining": int((retained & supply).sum()),
+        "analyst_remaining": int((retained & analyst).sum()),
+        "passed": True,
+    }
+
+
+def write_candidate_pairs(root: Path, mm: pd.DataFrame, original_keys, vertical_pairs, analyst_overlap) -> dict:
     """保存第一阶段表和审计摘要。"""
 
     required_keys = ["Stkcd", "event_Trddt", "StkcdRecall"]
+    audit = verify_candidate_pairs(mm, original_keys, vertical_pairs, analyst_overlap)
+    print("保存前公司对核验通过：", audit)
     root_out = output_dir(root)
     table_path = root_out / OUTPUT_NAME
     summary_path = root_out / SUMMARY_NAME
@@ -643,6 +712,7 @@ def write_candidate_pairs(root: Path, mm: pd.DataFrame) -> dict:
         "analyst_id_mode": ANALYST_ID_MODE,
         "analyst_lookback_days": ANALYST_LOOKBACK_DAYS,
         "drop_analyst_overlap": DROP_ANALYST_OVERLAP,
+        "pair_filter_audit": audit,
         "marketcap_breakpoint_mode": MARKETCAP_BREAKPOINT_MODE,
         "rows": int(len(mm)),
         "columns": list(mm.columns),
@@ -676,12 +746,13 @@ def main() -> dict:
     )
 
     # 3. 排除供应链和共同分析师覆盖公司对。
+    original_keys = mm[["Annodt", "event_Trddt", "Stkcd", "StkcdRecall"]].copy()
     mm_key = mm[["Annodt", "event_td", "Stkcd", "StkcdRecall"]].copy()
-    mm_key = filter_supply_chain_pairs(
+    mm_key, vertical_pairs = filter_supply_chain_pairs(
         mm_key=mm_key,
         supply_chain_path=paths["SC_NetWorkRelationsIndex_path"],
     )
-    mm_key = filter_analyst_overlap_pairs(
+    mm_key, analyst_overlap = filter_analyst_overlap_pairs(
         mm_key=mm_key,
         overlap_root=root / "中间结果/03_记忆矩阵/分析师共同覆盖_参考文献后",
         id_mode=ANALYST_ID_MODE,
@@ -699,7 +770,7 @@ def main() -> dict:
         raise ValueError("候选公司对基础表在公司对×事件交易日层面重复。")
 
     # 5. 保存统一候选表及原有审计摘要。
-    result = write_candidate_pairs(root, mm)
+    result = write_candidate_pairs(root, mm, original_keys, vertical_pairs, analyst_overlap)
     print(f"第一阶段完成：{result['table_path']}")
     print(f"候选公司对行数：{result['rows']:,}")
     return result

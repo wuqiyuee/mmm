@@ -79,11 +79,78 @@ def union_pipe_values(values):
     return "|".join(sorted(tokens))
 
 
+def verify_candidate_pairs(mm, original_keys, vertical_pairs, analyst_overlap):
+    """将最终表还原到自然公告日，逐条核对原始公司对的去留。"""
+    event_keys = ["Stkcd", "event_Trddt", "StkcdRecall"]
+    pair_keys = ["Annodt", "Stkcd", "StkcdRecall"]
+    supply_keys = ["yearCue", "Stkcd", "StkcdRecall"]
+    required = event_keys + ["Annodt", "sourceAnnodts", "lag1CueReportSources"]
+    missing = set(required) - set(mm.columns)
+    if missing or mm.empty or mm.duplicated(event_keys).any():
+        raise ValueError(f"候选表为空、事件键重复或缺少必要字段 {sorted(missing)}，禁止保存。")
+    if vertical_pairs is None or analyst_overlap is None:
+        raise ValueError("缺少供应链或共同分析师筛选依据，禁止保存。")
+    if analyst_overlap.empty or not (
+        analyst_overlap["lookback_days"].eq(ANALYST_LOOKBACK_DAYS)
+        & analyst_overlap["id_mode"].eq(ANALYST_ID_MODE)
+        & analyst_overlap["same_analyst_overlap"].eq(1)
+        & analyst_overlap["n_common_analysts"].gt(0)
+    ).fillna(False).all():
+        raise ValueError("共同分析师明细为空、覆盖标记异常或与设定口径不符，禁止保存。")
+
+    sources = mm["sourceAnnodts"]
+    if sources.isna().any() or not sources.str[:10].eq(mm["Annodt"].dt.strftime("%Y-%m-%d")).all():
+        raise ValueError("原始公告日期来源缺失或与公告日不符，禁止保存。")
+    actual = mm[event_keys + ["Annodt"]].copy()
+    multiple = sources.str.contains("|", regex=False)
+    if multiple.any():
+        expanded = mm.loc[multiple, event_keys].copy()
+        expanded["Annodt"] = sources.loc[multiple].str.split("|", regex=False)
+        expanded = expanded.explode("Annodt")
+        expanded["Annodt"] = pd.to_datetime(expanded["Annodt"], format="%Y-%m-%d")
+        actual = pd.concat([actual.loc[~multiple], expanded], ignore_index=True)
+
+    check = original_keys.merge(
+        actual, on=event_keys + ["Annodt"], how="outer", indicator=True, validate="1:1"
+    )
+    check["yearCue"] = check["Annodt"].dt.year
+    check = check.merge(vertical_pairs, on=supply_keys, how="left", validate="m:1")
+    check = check.merge(
+        analyst_overlap[pair_keys + ["same_analyst_overlap"]],
+        on=pair_keys, how="left", validate="m:1",
+    )
+    supply = check["vertical_related"].notna()
+    analyst = check["same_analyst_overlap"].notna()
+    excluded = supply | (analyst & DROP_ANALYST_OVERLAP)
+    retained = check["_merge"].ne("left_only")
+    unexpected = retained & (excluded | check["_merge"].eq("right_only"))
+    lost = ~retained & ~excluded
+    if unexpected.any() or lost.any():
+        raise ValueError(
+            f"公司对核验失败，多保留 {unexpected.sum()} 条，误删 {lost.sum()} 条，"
+            f"供应链残留 {(retained & supply).sum()} 条，共同分析师保留 {(retained & analyst).sum()} 条，禁止保存。"
+        )
+    return {
+        "input_rows": len(original_keys),
+        "supply_chain_removed": int(supply.sum()),
+        "analyst_matches": int(analyst.sum()),
+        "both_matches": int((supply & analyst).sum()),
+        "analyst_removed_after_supply": int((analyst & ~supply & excluded).sum()),
+        "filtered_rows": int(retained.sum()),
+        "merged_natural_date_rows": len(actual) - len(mm),
+        "supply_chain_remaining": int((retained & supply).sum()),
+        "analyst_remaining": int((retained & analyst).sum()),
+        "passed": True,
+    }
+
+
 PROJECT_ROOT = find_root()
 paths = build_input_paths(PROJECT_ROOT)
 
 
 # %% 01. 读取记忆矩阵并合并事件前第3个交易日市值
+vertical_pairs = None
+analyst_overlap = None
 matrix_path = paths["MemoryMatrixPattern_path"]
 daily_panel_path = paths["TRD_Dalyr_DGTW_path"]
 
@@ -168,6 +235,7 @@ print("提示公司总市值缺失比例：", mm["mktcap_tm3"].isna().mean())
 mm = mm.loc[
     mm["event_Trddt"].dt.year.between(START_YEAR, END_YEAR)
 ].copy()
+original_keys = mm[["Annodt", "event_Trddt", "Stkcd", "StkcdRecall"]].copy()
 
 print("表层级：提示公司 × 事件交易日 × 被提示公司")
 print("研究期内候选公司对：", mm.shape)
@@ -427,6 +495,8 @@ analyst_overlap = pd.read_csv(
         "StkcdRecall",
         "same_analyst_overlap",
         "n_common_analysts",
+        "lookback_days",
+        "id_mode",
     ],
     dtype={
         "Stkcd": "string",
@@ -450,7 +520,7 @@ analyst_overlap = analyst_overlap.drop_duplicates(
 )
 
 mm_key = mm_key.merge(
-    analyst_overlap,
+    analyst_overlap.drop(columns=["lookback_days", "id_mode"]),
     on=["Annodt", "Stkcd", "StkcdRecall"],
     how="left",
     validate="m:1",
@@ -637,6 +707,8 @@ display(mm.head(20))
 
 # %% 08. 保存统一候选表和原有审计摘要
 required_keys = ["Stkcd", "event_Trddt", "StkcdRecall"]
+audit = verify_candidate_pairs(mm, original_keys, vertical_pairs, analyst_overlap)
+print("保存前公司对核验通过：", audit)
 root_out = output_dir(PROJECT_ROOT)
 table_path = root_out / OUTPUT_NAME
 summary_path = root_out / SUMMARY_NAME
@@ -651,6 +723,7 @@ summary = {
     "analyst_id_mode": ANALYST_ID_MODE,
     "analyst_lookback_days": ANALYST_LOOKBACK_DAYS,
     "drop_analyst_overlap": DROP_ANALYST_OVERLAP,
+    "pair_filter_audit": audit,
     "marketcap_breakpoint_mode": MARKETCAP_BREAKPOINT_MODE,
     "rows": int(len(mm)),
     "columns": list(mm.columns),
