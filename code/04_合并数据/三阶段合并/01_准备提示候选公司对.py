@@ -1,10 +1,11 @@
 """第一阶段：准备所有提示口径共用的候选公司对。
 
-输入为正式记忆矩阵、提示公司日度市值、月度市值断点、供应链关系、
-分析师共同覆盖结果和盈余惊喜。输出一行代表提示公司×事件交易日×被提示公司。
+输入文件为正式记忆矩阵、提示公司日度市值、月度市值断点、供应链关系、分析师共同覆盖结果和盈余惊喜。
+输出一行代表提示公司×事件交易日×被提示公司。
 同行业排除及主提示资格判断留在第二阶段，第一阶段保留市值和断点缺失记录。
+
 本文件包含本阶段所需的全部计算函数，不导入或执行其他项目脚本。
-导入本文件不读取数据；直接执行时由主函数按顺序完成计算和保存。
+导入本脚本不读取数据；直接执行时由主函数按顺序完成计算和保存。
 """
 
 from __future__ import annotations
@@ -297,7 +298,8 @@ def filter_supply_chain_pairs(mm_key, supply_chain_path):
         is_a_share_pair
     ].copy()
 
-    # 沿用原脚本的方向转换规则。
+    # 按国泰安一级供应链字段界定上下游方向：PSCBusinessRelation为"1"表示PSCSymbol是Symbol的客户（Symbol为上游、PSCSymbol为下游）；
+    # 为"2"表示PSCSymbol是Symbol的供应商（PSCSymbol为上游、Symbol为下游），下方会进一步双向展开以便双向剔除。
     supply_chain["upstream_stkcd"] = np.where(
         supply_chain["PSCBusinessRelation"].eq("1"),
         supply_chain["Symbol"],
@@ -341,6 +343,7 @@ def filter_supply_chain_pairs(mm_key, supply_chain_path):
         .assign(vertical_related=1)
     )
 
+    # 与候选公司对进行匹配
     mm_key = mm_key.merge(
         vertical_pairs,
         on=["yearCue", "Stkcd", "StkcdRecall"],
@@ -728,7 +731,7 @@ def main() -> dict:
     root = find_root()
     paths = build_input_paths(root)
 
-    # 1. 读取记忆矩阵，合并事件前第3个交易日市值，再限制研究期。
+    # 1. 读取记忆矩阵，合并事件前第3个交易日市值，再限制样本时间。
     mm = load_pattern_matrix_with_marketcap(
         matrix_path=paths["MemoryMatrixPattern_path"],
         daily_panel_path=paths["TRD_Dalyr_DGTW_path"],
@@ -738,22 +741,23 @@ def main() -> dict:
     ].copy()
 
     # 2. 合并月度断点；缺失记录保留到第二阶段按口径处理。
+    # 市值90分位数和95分位数口径的删除缺失值，沪深300口径不删除，行业前几名的口径会重新匹配市值数据。
     mm = merge_monthly_marketcap_breakpoints(
         mm=mm,
         breakpoint_path=paths["marketcap_group_path"],
         breakpoint_mode=MARKETCAP_BREAKPOINT_MODE,
         drop_missing=False,
-    )
+    )# 这里的断点值是使用的主板、未清洗股票计算的月度序列。
 
     # 3. 排除供应链和共同分析师覆盖公司对。
     original_keys = mm[["Annodt", "event_Trddt", "Stkcd", "StkcdRecall"]].copy()
     mm_key = mm[["Annodt", "event_td", "Stkcd", "StkcdRecall"]].copy()
     mm_key, vertical_pairs = filter_supply_chain_pairs(
-        mm_key=mm_key,
+        mm_key=mm_key,# 排除供应链关系
         supply_chain_path=paths["SC_NetWorkRelationsIndex_path"],
     )
     mm_key, analyst_overlap = filter_analyst_overlap_pairs(
-        mm_key=mm_key,
+        mm_key=mm_key,# 排除共同分析师覆盖
         overlap_root=root / "中间结果/03_记忆矩阵/分析师共同覆盖_参考文献后",
         id_mode=ANALYST_ID_MODE,
         lookback_days=ANALYST_LOOKBACK_DAYS,
