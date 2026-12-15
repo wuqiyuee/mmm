@@ -1,7 +1,8 @@
-"""合并原始总市值构造日度行业名次，再匹配基础样本资格。
+"""合并原始总市值构造日度行业名次，再匹配基础样本资格(增加一列标签用于标记是否属于基础样本池)。
 
 以锐思补缺行业面板的股票、交易日为输出范围。基础样本资格在排名后匹配，
-未进入基础样本的股票也可以有名次。无法排名的名次输出为 NA（缺失值）。
+未进入基础样本的股票也可以有名次。无法排名(二级行业分组缺失、size缺失以及特殊情况)的名次输出为 NA 。
+
 """
 
 from pathlib import Path
@@ -21,7 +22,7 @@ BASE_SAMPLE_PATH = ROOT / "中间结果/01_清洗后样本/基础清洗后个股
 OUTPUT_PATH = ROOT / "中间结果/02_变量构造结果/行业提示资格/日度行业市值排名面板.csv"
 
 CHUNK_SIZE = 400_000
-A_SHARE_MARKETS = (1, 4, 16, 32)
+A_SHARE_MARKETS = (1, 4, 16, 32)# 仅A股市场
 KEYS = ["Stkcd", "Trddt"]
 INDUSTRY_COLUMNS = ["Stkcd", "td", "Trddt", "IndustryCode"]
 MARKET_COLUMNS = ["Stkcd", "Trddt", "Markettype", "Filling", "Dsmvtll"]

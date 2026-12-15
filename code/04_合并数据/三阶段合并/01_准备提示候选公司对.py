@@ -767,7 +767,9 @@ def main() -> dict:
     )
     mm = apply_pair_filters(mm=mm, mm_key=mm_key)
 
-    # 4. 合并映射到同一事件交易日的自然日来源，并匹配当前报告盈余惊喜。
+    # 4. 合并同一候选公司对映射到同一事件交易日的多条自然公告日记录（层级归并至提示公司×事件交易日×被提示公司），
+    # e.g. 一条是周六发布，会映射到周一，一条原本就是周一，这样两条就会重复。（但实际目前样本里没有这种）
+    #    再为存在滞后一期关系的记录匹配提示公司本次公告财报的盈余惊喜（sue1、sue2、sue3）。
     mm = deduplicate_pattern_event_pairs(mm)
     mm = merge_current_cue_sue(mm=mm, sue_path=paths["sue_path"])
     if mm.duplicated(["Stkcd", "event_Trddt", "StkcdRecall"]).any():
