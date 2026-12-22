@@ -25,7 +25,7 @@ DROP_ANALYST_OVERLAP = True
 MARKETCAP_BREAKPOINT_MODE = "prev_month"
 CHUNK_SIZE = 250_000
 
-OUTPUT_ROOT_NAME = "三阶段合并"
+OUTPUT_ROOT_NAME = "三阶段合并_提示公司原始市值"
 OUTPUT_NAME = "候选公司对基础表.csv"
 SUMMARY_NAME = "候选公司对审计摘要.json"
 
@@ -41,7 +41,8 @@ def build_input_paths(root: Path) -> dict:
     """第一阶段固定使用的正式输入文件。"""
     return {
         "MemoryMatrixPattern_path": root / "中间结果/03_记忆矩阵/MemoryMatrixPattern(交易变量用公告后首个交易日).csv",
-        "TRD_Dalyr_DGTW_path": root / "中间结果/01_清洗后样本/DGTW构建用个股日度面板.csv",
+        "daily_market_path": root / "中间结果/00_合并原始数据/CSMAR_日个股回报率(升级测试)_1995_2026.csv",
+        "calendar_path": root / "中间结果/01_清洗后样本/市场交易日历_td.csv",
         "marketcap_group_path": root / "中间结果/02_变量构造结果/8月度市值分组/月度市值分组.csv",
         "SC_NetWorkRelationsIndex_path": root / "input/CSMAR/供应链网络关系指标表2001-12-31至2025-12-31/SC_NetworkRelationsIndex.csv",
         "analyst_forecast_path": root / "中间结果/00_合并原始数据/CSMAR_分析师预测指标文件_合并结果.csv",
@@ -79,7 +80,7 @@ def union_pipe_values(values):
     return "|".join(sorted(tokens))
 
 
-def load_pattern_matrix_with_marketcap(matrix_path, daily_panel_path):
+def load_pattern_matrix_with_marketcap(matrix_path, daily_market_path, calendar_path):
     """读取公司对记忆矩阵，合并提示公司事件前第三个交易日的市值。"""
 
     mm = pd.read_csv(
@@ -113,40 +114,51 @@ def load_pattern_matrix_with_marketcap(matrix_path, daily_panel_path):
     mm["event_td"] = pd.to_numeric(
         mm["event_td"], errors="coerce"
     )
+    mm = mm.loc[
+        mm["event_Trddt"].dt.year.between(START_YEAR, END_YEAR)
+    ].copy()
     mm["td_tm3"] = mm["event_td"] - 3
 
-    # 读取个股日度市值。
-    mktcap = pd.read_csv(
-        daily_panel_path,
-        encoding="utf-8",
-        usecols=["Stkcd", "td", "size", "sizew"],
+    calendar = pd.read_csv(
+        calendar_path, usecols=["td", "Trddt"], parse_dates=["Trddt"],
+    ).rename(columns={"td": "td_tm3"})
+
+    wanted = mm[["Stkcd", "td_tm3"]].drop_duplicates().merge(
+        calendar, on="td_tm3", how="left", validate="m:1",
+    )
+    if wanted["Trddt"].isna().any():
+        raise ValueError("有提示公司的事件前第 3 个交易日未匹配到交易日历。")
+
+    matched_parts = []
+    for chunk in pd.read_csv(
+        daily_market_path,
+        encoding="utf-8-sig",
+        usecols=["Stkcd", "Trddt", "Markettype", "Filling", "Dsmvtll", "Dsmvosd"],
         dtype={"Stkcd": "string"},
+        chunksize=CHUNK_SIZE,
+    ):
+        chunk["Stkcd"] = chunk["Stkcd"].str.strip().str.zfill(6)
+        chunk["Trddt"] = pd.to_datetime(chunk["Trddt"], errors="coerce")
+        matched = chunk.merge(wanted, on=["Stkcd", "Trddt"], validate="m:1")
+        market_type = pd.to_numeric(matched["Markettype"], errors="coerce")
+        matched["Filling"] = pd.to_numeric(matched["Filling"], errors="coerce")
+        matched = matched.loc[
+            market_type.isin([1, 4, 16, 32]) & matched["Filling"].isin([0, 1])
+        ]
+        if not matched.empty:
+            matched_parts.append(matched)
+
+    if not matched_parts:
+        raise ValueError("原始 A 股日度行情未匹配到任何提示公司的市值。")
+
+    matched = (
+        pd.concat(matched_parts, ignore_index=True)
+        .sort_values("Filling", ascending=False, kind="stable")
+        .drop_duplicates(["Stkcd", "td_tm3"], keep="last")
     )
-
-    mktcap["Stkcd"] = mktcap["Stkcd"].apply(normalize_stock_code)
-    mktcap["td"] = pd.to_numeric(mktcap["td"], errors="coerce")
-
-    mktcap = mktcap.rename(
-        columns={
-            "td": "td_tm3",
-            "size": "mktcap_tm3",
-            "sizew": "float_mktcap_tm3",
-        }
-    )
-
-    # 同一提示公司在同一事件日可能对应多个被提示公司。
-    # 先提取需要匹配的唯一键，减少重复匹配。
-    mktcap_key = (
-        mm[["Stkcd", "td_tm3"]]
-        .drop_duplicates()
-        .merge(
-            mktcap[
-                ["Stkcd", "td_tm3", "mktcap_tm3", "float_mktcap_tm3"]
-            ],
-            how="left",
-            on=["Stkcd", "td_tm3"],
-            validate="m:1",
-        )
+    mktcap_key = matched[["Stkcd", "td_tm3"]].assign(
+        mktcap_tm3=pd.to_numeric(matched["Dsmvtll"], errors="coerce") * 1000,
+        float_mktcap_tm3=pd.to_numeric(matched["Dsmvosd"], errors="coerce") * 1000,
     )
 
     # 将提示公司的市值合并回每条公司对记录。
@@ -731,14 +743,12 @@ def main() -> dict:
     root = find_root()
     paths = build_input_paths(root)
 
-    # 1. 读取记忆矩阵，合并事件前第3个交易日市值，再限制样本时间。
+    # 1. 读取记忆矩阵，限制样本年份，再匹配事件前第 3 个交易日的原始市值。
     mm = load_pattern_matrix_with_marketcap(
         matrix_path=paths["MemoryMatrixPattern_path"],
-        daily_panel_path=paths["TRD_Dalyr_DGTW_path"],
+        daily_market_path=paths["daily_market_path"],
+        calendar_path=paths["calendar_path"],
     )
-    mm = mm.loc[
-        mm["event_Trddt"].dt.year.between(START_YEAR, END_YEAR)
-    ].copy()
 
     # 2. 合并月度断点；缺失记录保留到第二阶段按口径处理。
     # 市值90分位数和95分位数口径的删除缺失值，沪深300口径不删除，行业前几名的口径会重新匹配市值数据。
