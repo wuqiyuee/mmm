@@ -25,7 +25,7 @@ SUE_DENOMINATOR_MODE = "nonmissing_sue" # 仅使用sue非缺失的合格提示�
 TOP_MOVER_MODE = "any"# 历史价格异动强记忆口径
 START_YEAR = 2005
 END_YEAR = 2025
-STAGE_ROOT_NAME = "三阶段合并"
+STAGE_ROOT_NAME = "三阶段合并_提示公司原始市值"
 INPUT_NAME = "候选公司对基础表.csv"
 
 
@@ -1070,6 +1070,14 @@ def check_cue_rank_bounds(mm, top_ns, audit_dir):
         stop_with_audit(mm.loc[unknown], audit_dir, "提示公司行业名次待核对.csv", "提示公司行业名次缺失")
 
 
+# 【口径提醒 / 待修正】
+# 本函数中主提示列 quarterLag1size90plus 绑定全体行业前 N 名提示公司（mainCueEligible），
+# 但三个辅助规模组（size50_90、size10_50、size10minus）也额外与 eligible（行业前 N 名资格）取了交集
+# （且下方 size90plus 仅赋值、未用于构造滞后提示列），与市值分位、沪深 300 分支“辅助规模组按全体候选
+# 提示公司真实市值划分”的口径不同。
+# 影响范围：仅使用主提示列的表 2（主回归）与图 2（收益动态）不受影响；若后续将行业前 N 名面板用于
+# 表 4（规模异质性）或表 5（心理机制）等多规模组同框回归，辅助规模组会嵌套在主组内且非前 N 名中小提示公司
+# 会全部落入对照组，请先核对并修正本函数口径。
 def add_industry_cue_flags(mm, top_n):
     rank = pd.to_numeric(mm["rankingIndustryRank"], errors="coerce")
     main = rank.le(int(top_n)).fillna(False)
@@ -1257,9 +1265,9 @@ def write_definition_output(
         cue_label = label if top_n in SINGLE_RUN_TOP_NS else f"行业前{top_n}名"
     else:
         cue_label = {
-            "size90": "市值90分位",
-            "size95": "市值95分位",
-            "hs300": "沪深300",
+            "size90": "市值90分位_提示公司原始市值",
+            "size95": "市值95分位_提示公司原始市值",
+            "hs300": "沪深300_提示公司原始市值",
         }[definition]
 
     summary = {
@@ -1329,7 +1337,7 @@ def main(industry_top_n: int | None = None) -> dict:
         ("size90", None),
         ("size95", None),
         ("hs300", None),
-    ] + [("industry_top", number) for number in TOP_NS]:
+    ]:
         print(f"构造提示事件：{definition}，行业名额：{top_n}", flush=True)
         results.append(build_one_definition(root, candidates, definition, top_n, industry_daily))
     index_path = stage_root(root) / "提示事件" / "本次运行结果.json"

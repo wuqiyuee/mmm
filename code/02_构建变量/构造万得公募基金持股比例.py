@@ -29,7 +29,7 @@ WIND_AVAILABLE_DATES: dict[date, date] = {}
 
 
 def get_available_date(report_date: date) -> tuple[date, str]:
-    """有万得历史可用日期时优先使用，否则取披露截止日次日作为代理。"""
+    """有万得历史可用日期时优先使用，否则取披露截止日次日作为代理，防止前视偏差"""
     if report_date in WIND_AVAILABLE_DATES:
         available_date = WIND_AVAILABLE_DATES[report_date]
         if available_date <= report_date:

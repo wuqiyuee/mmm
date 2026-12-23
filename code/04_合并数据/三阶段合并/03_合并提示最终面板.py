@@ -28,7 +28,7 @@ REGRESSION_SAMPLE_SPEC = 5
 SINGLE_RUN_TOP_NS = (6, 7, 8)
 FACTOR_INDUSTRY_TOP_N = 5
 CHUNK_SIZE = 250_000
-STAGE_ROOT_NAME = "三阶段合并"
+STAGE_ROOT_NAME = "三阶段合并_提示公司原始市值"
 EVENT_ROOT_NAME = "提示事件"
 FINAL_ROOT_NAME = "最终面板"
 # 本次使用的被解释变量口径。
@@ -2176,10 +2176,10 @@ def main(industry_top_n: int | None = None) -> dict:
             ("size90", None, event_root / "size90/提示事件.csv"),
             ("size95", None, event_root / "size95/提示事件.csv"),
             ("hs300", None, event_root / "hs300/提示事件.csv"),
-            ("industry_top", 2, event_root / "行业前2名_提示公司未清洗/提示事件.csv"),
-            ("industry_top", 4, event_root / "行业前4名_提示公司未清洗/提示事件.csv"),
-            ("industry_top", 5, event_root / "行业前5名_提示公司未清洗/提示事件.csv"),
-            ("industry_top", 10, event_root / "行业前10名_提示公司未清洗/提示事件.csv"),
+            # ("industry_top", 2, event_root / "行业前2名_提示公司未清洗/提示事件.csv"),
+            # ("industry_top", 4, event_root / "行业前4名_提示公司未清洗/提示事件.csv"),
+            # ("industry_top", 5, event_root / "行业前5名_提示公司未清洗/提示事件.csv"),
+            # ("industry_top", 10, event_root / "行业前10名_提示公司未清洗/提示事件.csv"),
         ]
 
     # 开始计算前，检查各口径的事件表和摘要是否齐全。
