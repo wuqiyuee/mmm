@@ -1,12 +1,13 @@
 """第三阶段：把统一提示事件表合并到日度面板并生成最终回归面板。
 
-所有计算实现在本文件内，仅导入标准库和第三方库，不加载其他项目脚本。
 各口径按同一顺序处理日度基础面板、自身公告和公司事件、新闻、提示事件、
 特征调整收益、干扰和盈余惊喜分组、缩尾、基准样本筛选及未来提示变量。
+
 参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
 用 --industry-top-n 指定6、7或8时，只合并所选行业排名口径的面板。
 用 --return-definition 选择因子收益时，默认生成市值90分位面板，
 指定 --industry-top-n 5 时生成行业前5名面板。口径名带 _car 时使用累计异常收益。
+
 CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射至下一交易日。
 """
 
@@ -118,6 +119,7 @@ def build_stage_paths(root: Path) -> dict:
     paths = {
         "TRD_Dalyr_DGTW_path": root / "中间结果/01_清洗后样本/DGTW构建用个股日度面板.csv",
         "eligibility_path": root / "中间结果/01_清洗后样本/基础清洗后个股日度样本索引_td.csv",
+        "calendar_path": root / "中间结果/01_清洗后样本/市场交易日历_td.csv",
         "IAR_Rept_path": root / "input/CSMAR/年、中、季报基本情况文件1990-12-31至2026-06-30/IAR_Rept.csv",
         "performance_forecast_controls_path": root / "中间结果/02_变量构造结果/5公司公告事件/业绩预告快报控制变量_公告日期口径.csv",
         "other_event_controls_path": root / "中间结果/02_变量构造结果/5公司公告事件/专题研究事件控制变量_公告日期口径.csv",
@@ -447,6 +449,7 @@ def add_own_earnings_announcement_flag(
     announcement_dates = (
         report[["Annodt"]]
         .dropna()
+        .loc[lambda dates: dates["Annodt"] >= calendar["Trddt"].min()]
         .drop_duplicates()
         .sort_values("Annodt")
     )
@@ -497,7 +500,7 @@ def add_own_earnings_announcement_flag(
             raise ValueError("公告窗口必须为非负整数。")
         event_keys = pd.MultiIndex.from_frame(own_ea[["StkcdRecall", "td"]])
         for offset in range(1, window + 1):
-            for prefix, sign in [("tm", -1), ("tp", 1)]:
+            for prefix, sign in [("tp", 1), ("tm", -1)]:
                 target_keys = pd.MultiIndex.from_arrays([
                     daily_panel["StkcdRecall"], daily_panel["td"] + sign * offset,
                 ])
@@ -538,100 +541,6 @@ def add_own_earnings_announcement_flag(
 
     return daily_panel
 
-
-def add_own_ea_windows(daily_panel, window=10):
-    """生成自身公告日前后若干个交易日的控制变量。"""
-
-    if (
-        not isinstance(window, int)
-        or isinstance(window, bool)
-        or window <= 0
-    ):
-        raise ValueError("自身公告窗口长度必须为正整数")
-
-    key_cols = ["StkcdRecall", "td"]
-
-    # 日度主面板必须在被提示公司—交易日序号层面唯一。
-    duplicate_count = daily_panel.duplicated(key_cols).sum()
-    print(
-        "日度主面板中 StkcdRecall-td 重复数：",
-        duplicate_count,
-    )
-
-    if duplicate_count != 0:
-        raise ValueError(
-            "日度主面板中 StkcdRecall-td 不唯一，"
-            "不能构造自身公告窗口。"
-        )
-
-    # 提取自身公告发生的公司—交易日序号。
-    own_ea_td = (
-        daily_panel.loc[
-            daily_panel["ownEA"].eq(1),
-            ["StkcdRecall", "td"],
-        ]
-        .drop_duplicates()
-        .copy()
-    )
-
-    print("ownEA 事件数：", len(own_ea_td))
-
-    for i in range(1, window + 1):
-        # ownEA_tp{i}：当前日之后第 i 个交易日发生自身公告。
-        future_ea = own_ea_td.copy()
-        future_ea["td"] = future_ea["td"] - i
-        future_ea = (
-            future_ea
-            .drop_duplicates(["StkcdRecall", "td"])
-            .assign(**{f"ownEA_tp{i}": 1})
-        )
-
-        daily_panel = daily_panel.merge(
-            future_ea,
-            on=["StkcdRecall", "td"],
-            how="left",
-            validate="one_to_one",
-        )
-
-        daily_panel[f"ownEA_tp{i}"] = (
-            daily_panel[f"ownEA_tp{i}"]
-            .fillna(0)
-            .astype("int8")
-        )
-
-        # ownEA_tm{i}：当前日之前第 i 个交易日发生自身公告。
-        past_ea = own_ea_td.copy()
-        past_ea["td"] = past_ea["td"] + i
-        past_ea = (
-            past_ea
-            .drop_duplicates(["StkcdRecall", "td"])
-            .assign(**{f"ownEA_tm{i}": 1})
-        )
-
-        daily_panel = daily_panel.merge(
-            past_ea,
-            on=["StkcdRecall", "td"],
-            how="left",
-            validate="one_to_one",
-        )
-
-        daily_panel[f"ownEA_tm{i}"] = (
-            daily_panel[f"ownEA_tm{i}"]
-            .fillna(0)
-            .astype("int8")
-        )
-
-    print("ownEA 前后窗口变量生成完成。")
-
-    own_ea_window_cols = (
-        [f"ownEA_tp{i}" for i in range(1, window + 1)]
-        + ["ownEA"]
-        + [f"ownEA_tm{i}" for i in range(1, window + 1)]
-    )
-
-    print(daily_panel[own_ea_window_cols].sum())
-
-    return daily_panel
 
 
 def merge_own_event_controls(
@@ -1845,8 +1754,9 @@ def load_recalled_daily_panel(root: Path, paths: dict) -> pd.DataFrame:
         daily_panel=daily,
         report_path=paths["IAR_Rept_path"],
         event_date_mode="next_if_nontrading",
+        calendar_path=paths["calendar_path"],
+        window=10,
     )
-    daily = add_own_ea_windows(daily_panel=daily, window=10)
     daily = merge_own_event_controls(
         daily_panel=daily,
         performance_forecast_path=paths["performance_forecast_controls_path"],
@@ -1893,11 +1803,11 @@ def add_final_panel_features(
     )
     daily = add_interference_groups(daily)
     daily = add_sue_cue_quantiles(daily)
-    daily = add_recalled_firm_size_group(daily)
+    daily = add_recalled_firm_size_group(daily)# 按年分大小公司；注意 t-3 市值缺失行在 smallFirm 中会被置 0，表 4 筛大公司组时须额外排除市值缺失
     winsor_limits, winsor_source_cols = compute_pattern_winsor_limits(
         daily_panel=daily,
         p=0.01,
-    )
+    )#  1% 缩尾
     daily = prepare_pattern_baseline_inputs(
         daily_panel=daily,
         winsor_limits=winsor_limits,
@@ -1905,7 +1815,7 @@ def add_final_panel_features(
     daily = filter_pattern_baseline_sample(
         daily_panel=daily,
         regression_sample_spec=REGRESSION_SAMPLE_SPEC,
-    )
+    )# 依次用[t,t+1]和[t,t+10]跑两轮筛样：要求因变量+28项控制/提示+固定效应与聚类列非缺失且有限，再递归删单例（规格5查公司×年季，规格6另查日期）
     if daily.empty:
         raise ValueError(f"{definition}筛样后没有观测。")
     daily = daily.sort_values(["StkcdRecall", "Trddt"]).reset_index(drop=True)
