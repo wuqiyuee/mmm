@@ -52,6 +52,8 @@ INPUT_PANEL_PATH = PROJECT_ROOT / (
     "最终回归面板_筛样规格5.csv"
 )
 
+INCLUDE_OWNERSHIP_INTERACTION = False
+
 # 直接运行时，命令行参数覆盖顶部默认面板路径。
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="读取选定最终面板，估计表2收益回归。")
@@ -61,8 +63,15 @@ if __name__ == "__main__":
         default=INPUT_PANEL_PATH,
         help="最终面板文件路径；未指定时使用顶部默认路径。",
     )
+    parser.add_argument(
+        "--ownership-interaction",
+        action="store_true",
+        default=INCLUDE_OWNERSHIP_INTERACTION,
+        help="加入公募持股比例及Cue与持股比例交互项，并单独输出。",
+    )
     cli_args = parser.parse_args()
     INPUT_PANEL_PATH = cli_args.panel
+    INCLUDE_OWNERSHIP_INTERACTION = cli_args.ownership_interaction
 
 # 2. 读取与面板同名的口径摘要。
 SUMMARY_PATH = INPUT_PANEL_PATH.with_suffix(".json")
@@ -148,6 +157,12 @@ NEWS_COLUMNS = [
 # 完整控制变量，共27项。
 CONTROL_COLUMNS = OWN_EA_COLUMNS + EVENT_COLUMNS + NEWS_COLUMNS
 
+OWNERSHIP_COLUMNS = [
+    "ior_reg",
+    "ior_status",
+    "ior_report_date",
+]
+
 from 图2图3扩展_日期固定效应回归公共模块 import two_way_cluster_covariance
 
 
@@ -162,7 +177,11 @@ OUTPUT_DIR = (
     / "表2_收益回归"
 )
 
-OUTPUT_TAG = SPEC_ID
+if INCLUDE_OWNERSHIP_INTERACTION:
+    OUTPUT_DIR = OUTPUT_DIR / "公募持股交互"
+    OUTPUT_TAG = f"{SPEC_ID}_公募持股交互"
+else:
+    OUTPUT_TAG = SPEC_ID
 
 TABLE2_RESULTS_PATH = OUTPUT_DIR / (
     f"表2_模型汇总_{OUTPUT_TAG}.csv"
@@ -617,6 +636,12 @@ def load_selected_main_panel() -> pd.DataFrame:
         column for _, column, _ in table2_outcomes
     ]
 
+    ownership_columns = (
+        OWNERSHIP_COLUMNS
+        if INCLUDE_OWNERSHIP_INTERACTION
+        else []
+    )
+
     numeric_columns = [
         CUE_COLUMN,
         *CONTROL_COLUMNS,
@@ -629,8 +654,8 @@ def load_selected_main_panel() -> pd.DataFrame:
         "Filling",
         "cueDefinition",
         *numeric_columns,
+        *ownership_columns,
     ]
-
     # 沿用此前读取时的单精度数值类型。
     column_types = {
         column: "float32"
@@ -641,6 +666,13 @@ def load_selected_main_panel() -> pd.DataFrame:
         "Filling": "float32",
         "cueDefinition": "string",
     })
+
+    if INCLUDE_OWNERSHIP_INTERACTION:
+        column_types.update({
+            "ior_reg": "float32",
+            "ior_status": "string",
+            "ior_report_date": "string",
+        })
 
     print(f"正在读取正式合并面板：{INPUT_PANEL_PATH}", flush=True)
 
@@ -653,6 +685,18 @@ def load_selected_main_panel() -> pd.DataFrame:
 
     if data.empty:
         raise ValueError("正式合并面板没有观测。")
+
+    if INCLUDE_OWNERSHIP_INTERACTION:
+        print("公募持股状态分布：", flush=True)
+        print(data["ior_status"].value_counts(dropna=False), flush=True)
+        print(
+            f"ior_reg缺失数量：{data['ior_reg'].isna().sum():,}",
+            flush=True,
+        )
+        data["ior_report_date"] = pd.to_datetime(
+            data["ior_report_date"],
+            errors="coerce",
+        )
 
     data["Trddt"] = pd.to_datetime(
         data["Trddt"],

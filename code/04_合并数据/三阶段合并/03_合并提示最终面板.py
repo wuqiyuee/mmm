@@ -31,7 +31,27 @@ FACTOR_INDUSTRY_TOP_N = 5
 CHUNK_SIZE = 250_000
 STAGE_ROOT_NAME = "三阶段合并_提示公司原始市值"
 EVENT_ROOT_NAME = "提示事件"
-FINAL_ROOT_NAME = "最终面板"
+
+# 是否合入被提示公司的公募基金持股比例。
+INCLUDE_FUND_OWNERSHIP = False
+
+# 万得使用现股票代码回溯记录历史持仓。
+# 以下五组对应关系已结合国泰安公司资料及实际持仓数据核对。
+# 仅用于匹配同一报告期的公募持股比例，保留被提示公司原始代码。
+FUND_CODE_MAP = {
+    "000022": "001872",  # 深赤湾A → 招商港口
+    "000043": "001914",  # 中航善达 → 招商积余
+    "300114": "302132",  # 中航电测 → 中航成飞
+    "600849": "601607",  # 上药转换 → 上海医药
+    "601313": "601360",  # 江南嘉捷 → 三六零
+}
+
+# 特殊情况：历史600018（上港集箱）在万得中以T00018.SH收录，
+# 涉及2004年年报至2006年中报共4期持仓。
+# 当前基础样本中的600018始于2007-10-26，均对应新上港集团。
+# 若未来扩大历史样本范围，须根据报告期及上市主体单独匹配。
+
+
 # 本次使用的被解释变量口径。
 RETURN_DEFINITION = "self_built_labels"
 
@@ -95,11 +115,25 @@ if __name__ == "__main__":
         help="只生成指定行业排名口径的面板。因子收益可选5，标签收益可选6、7或8。",
     )
 
+    parser.add_argument(
+        "--include-fund-ownership",
+        action="store_true",
+        default=INCLUDE_FUND_OWNERSHIP,
+        help="合入公募基金持股变量，输出到独立的含公募持股面板目录。",
+    )
+
     cli_args = parser.parse_args()
 
     RETURN_DEFINITION = cli_args.return_definition
     REGRESSION_SAMPLE_SPEC = cli_args.sample_spec
+    INCLUDE_FUND_OWNERSHIP = cli_args.include_fund_ownership
 
+
+FINAL_ROOT_NAME = (
+    "最终面板_含公募持股"
+    if INCLUDE_FUND_OWNERSHIP
+    else "最终面板"
+)
 if RETURN_DEFINITION not in RETURN_SETTINGS:
     raise ValueError(f"无法识别被解释变量口径：{RETURN_DEFINITION}")
 
@@ -125,6 +159,20 @@ def build_stage_paths(root: Path) -> dict:
         "other_event_controls_path": root / "中间结果/02_变量构造结果/5公司公告事件/专题研究事件控制变量_公告日期口径.csv",
         "AES_AEV_controls_path": root / "中间结果/02_变量构造结果/3分段新闻_AES_AEV/DATAGO_分段新闻_真实交易日控制变量.csv",
     }
+
+    if INCLUDE_FUND_OWNERSHIP:
+        # 公募持股报告期表：股票代码、报告期、代理可用日和原始比例。
+        paths["fund_holdings_path"] = root / (
+            "中间结果/02_变量构造结果/公募基金持股/"
+            "万得公募基金持股_报告期.csv"
+        )
+
+        # 公司文件：用于核对历史证券身份及报告期末上市资格。
+        paths["company_info_path"] = root / (
+            "input/CSMAR/"
+            "公司文件(1990-12-10至2026-08-21)/TRD_Co.csv"
+        )
+
     if FACTOR_MODEL is None:
         paths["adjusted_return_path"] = (
             root / "中间结果/02_变量构造结果/1DGTW特征调整收益率" / RETURN_FILE
@@ -1829,6 +1877,282 @@ def add_final_panel_features(
     return daily
 
 
+def merge_fund_ownership(
+    daily: pd.DataFrame,
+    paths: dict,
+) -> pd.DataFrame:
+    """按交易日匹配被提示公司最新可用的公募基金持股比例。"""
+
+    # 1. 读取万得股票×报告期公募基金持股表。
+    holdings = pd.read_csv(
+        paths["fund_holdings_path"],
+        usecols=[
+            "Stkcd",
+            "report_date",
+            "available_date",
+            "ior_float_pct",
+            "ior_out_of_range",
+        ],
+        dtype={"Stkcd": "string"},
+        parse_dates=["report_date", "available_date"],
+        encoding="utf-8-sig",
+    )
+
+    if holdings.empty:
+        raise ValueError("公募基金持股表为空。")
+
+    if holdings[["Stkcd", "report_date", "available_date"]].isna().any().any():
+        raise ValueError("公募基金持股表存在股票代码或日期缺失。")
+
+    if holdings.duplicated(["Stkcd", "report_date"]).any():
+        raise ValueError("公募基金持股表在股票×报告期层面存在重复。")
+
+    # 2. 提取各报告期及其代理可用日。
+    schedule = (
+        holdings[["report_date", "available_date"]]
+        .drop_duplicates()
+        .sort_values("report_date")
+        .reset_index(drop=True)
+    )
+
+    if schedule["report_date"].duplicated().any():
+        raise ValueError("同一持股报告期对应多个代理可用日。")
+
+    if (schedule["available_date"] <= schedule["report_date"]).any():
+        raise ValueError("持股代理可用日必须晚于报告期末。")
+
+    if not schedule["available_date"].is_monotonic_increasing:
+        raise ValueError("持股代理可用日未按报告期顺序排列。")
+
+    if schedule["available_date"].duplicated().any():
+        raise ValueError("不同持股报告期对应相同代理可用日。")
+
+    # 3. 提取最终面板的唯一交易日。
+    trading_dates = (
+        daily[["Trddt"]]
+        .drop_duplicates()
+        .sort_values("Trddt")
+        .reset_index(drop=True)
+    )
+
+    # 4. 每个交易日匹配截至当天已经可用的最新持股报告期。
+    date_map = pd.merge_asof(
+        trading_dates,
+        schedule,
+        left_on="Trddt",
+        right_on="available_date",
+        direction="backward",
+        allow_exact_matches=True,
+    )
+
+
+    # 5. 将每个交易日对应的最新可用持股报告期匹配至日度面板。
+    daily["ior_report_date"] = daily["Trddt"].map(
+        date_map.set_index("Trddt")["report_date"]
+    )
+
+    # 6. 提取唯一的被提示公司×持股报告期组合，减少重复匹配。
+    stock_reports = (
+        daily[["StkcdRecall", "ior_report_date"]]
+        .dropna(subset=["ior_report_date"])
+        .drop_duplicates()
+        .reset_index(drop=True)
+    )
+
+    # 7. 根据历史代码映射关系生成万得持股匹配代码。
+    stock_reports["ior_match_code"] = (
+        stock_reports["StkcdRecall"].replace(FUND_CODE_MAP)
+    )
+
+    # 8. 读取公司文件，提取沪深A股历史上市日期。
+    company = pd.read_csv(
+        paths["company_info_path"],
+        usecols=["Stkcd", "Listdt", "Markettype"],
+        dtype={"Stkcd": "string"},
+        encoding="utf-8-sig",
+    )
+
+    company = company.loc[
+        company["Markettype"].isin([1, 4, 16, 32])
+    ].copy()
+
+    company["Listdt"] = pd.to_datetime(
+        company["Listdt"], errors="raise"
+    )
+
+    # 将已核实的历史代码与现代码归入同一持股匹配代码。
+    company["ior_match_code"] = (
+        company["Stkcd"].replace(FUND_CODE_MAP)
+    )
+
+    # 同一代码链取最早上市日期，避免使用新代码启用日误判历史上市资格。
+    listing_dates = (
+        company.groupby("ior_match_code")["Listdt"].min()
+    )
+
+    stock_reports["listing_date"] = (
+        stock_reports["ior_match_code"].map(listing_dates)
+    )
+
+    # 9. 判断被提示公司在持股报告期末是否已经上市。
+    stock_reports["listed_at_report"] = (
+        stock_reports["listing_date"].notna()
+        & stock_reports["listing_date"].le(
+            stock_reports["ior_report_date"]
+        )
+    )
+
+    # 10. 按持股匹配代码×报告期合并万得公募持股比例。
+    stock_reports = stock_reports.merge(
+        holdings[
+            ["Stkcd", "report_date", "ior_float_pct", "ior_out_of_range"]
+        ],
+        left_on=["ior_match_code", "ior_report_date"],
+        right_on=["Stkcd", "report_date"],
+        how="left",
+        validate="many_to_one",
+        indicator="ior_merge",
+    )
+
+
+    # ================================================================
+    # 公募基金持股比例的匹配及缺失值处理口径
+    # ================================================================
+    # 一、匹配规则
+    # 1. 按交易日匹配代理可用日不晚于当天的最新一期中报或年报持仓。
+    # 2. 先确定报告期，再按股票代码匹配持仓；当期缺行时不沿用更早一期持仓。
+    # 3. 对已核实的历史股票代码进行映射，避免代码变更造成假缺失。
+    # 4. 根据历史上市日期判断股票在对应报告期末是否已经上市。
+    #
+    # 二、缺失值处理依据
+    # 万得公募基金持股汇总表仅收录观察到公募基金持仓的股票。
+    # 经万得与国泰安基金持仓数据交叉核查，符合上市资格且当期
+    # 未观察到持仓的股票，主检验假定其公募基金持股比例为0。
+    # 该处理属于研究假设，保留匹配状态以便后续稳健性检验。
+    #
+    # 三、具体赋值规则
+    # 1. 万得有记录且持股比例在[0, 100]之间：保留原值。
+    # 2. 万得有记录且原始比例显示为0：保留0，归为原始匹配。
+    # 3. 万得无记录，但报告期已覆盖、证券身份已确认且当时已上市：
+    #    持股比例赋0，归为条件补零。
+    # 4. 万得有持仓记录但比例为空：保留缺失。
+    # 5. 原始持股比例小于0或大于100：回归用比例设为缺失。
+    # 6. 报告期末尚未上市或证券身份、上市资格无法确认：保留缺失。
+    # 7. 交易日尚无可用报告期：保留缺失。
+    #
+    # 四、回归使用口径
+    # 主检验：保留原始有效匹配及条件补零的观测。
+    # 稳健性检验：仅保留原始有效匹配的观测，包括原始显示为0的记录。
+    # 持股比例采用百分数单位，例如5.2表示5.2%，不额外缩尾或标准化。
+    # 第三阶段不因公募基金持股比例缺失而剔除观测。
+    # 原有主回归及图2沿用原基准样本筛选规则。
+    # 在后续公募基金持股异质性检验中，再根据持股比例的有效性
+    # 筛选共同回归样本，确保基准模型与交互模型使用相同的观测。
+    # ================================================================
+
+
+    # 最终面板保留的公募基金持股变量：
+    # ior_reg         ：回归用公募基金持股占流通股比例（%）。
+    # ior_status      ：持股匹配状态，用于区分原始匹配、条件补零及各类缺失。
+    # ior_report_date ：交易日对应的最新可用持股报告期末日期。
+
+    # 11. 检查样本期间所需的中报和年报是否连续覆盖。
+    expected_reports = pd.date_range(
+        start=f"{START_YEAR - 1}-12-31",
+        end=f"{END_YEAR}-06-30",
+        freq=pd.offsets.MonthEnd(6),
+    )
+
+    missing_reports = expected_reports.difference(schedule["report_date"])
+
+    if not missing_reports.empty:
+        raise ValueError(
+            f"公募基金持股表缺少报告期：{missing_reports.tolist()}"
+        )
+
+    # 核对原始股票代码、持股匹配代码及历史上市日期。
+    identity_valid = (
+        stock_reports["StkcdRecall"].isin(company["Stkcd"])
+        & stock_reports["ior_match_code"].isin(company["Stkcd"])
+        & stock_reports["listing_date"].notna()
+    )
+
+    # 证券身份明确且在报告期末已经上市。
+    eligible = identity_valid & stock_reports["listed_at_report"]
+
+
+    # 12. 区分持股匹配状态，并按研究口径生成回归用持股比例。
+    raw_ratio = stock_reports["ior_float_pct"]
+
+    # 万得当期存在持仓记录。
+    matched = eligible & stock_reports["ior_merge"].eq("both")
+
+    # 万得当期无持仓记录，且满足条件补零要求。
+    zero_imputed = eligible & stock_reports["ior_merge"].eq("left_only")
+
+    # 原始持股比例有效，包括原始显示为0的记录。
+    valid_ratio = (
+        matched
+        & raw_ratio.notna()
+        & raw_ratio.between(0, 100)
+        & stock_reports["ior_out_of_range"].eq(0)
+    )
+
+    # 初始化回归用持股比例，仅对有效匹配和条件补零记录赋值。
+    stock_reports["ior_reg"] = raw_ratio.where(valid_ratio)
+    stock_reports.loc[zero_imputed, "ior_reg"] = 0.0
+
+    # 记录持股匹配状态，供后续样本核查及稳健性检验使用。
+    stock_reports["ior_status"] = "身份或上市资格待核查"
+
+    stock_reports.loc[
+        identity_valid & ~stock_reports["listed_at_report"],
+        "ior_status",
+    ] = "报告期末尚未上市"
+
+    stock_reports.loc[
+        matched & raw_ratio.isna(),
+        "ior_status",
+    ] = "原始比例缺失"
+
+    stock_reports.loc[
+        matched & raw_ratio.notna() & ~valid_ratio,
+        "ior_status",
+    ] = "原始比例异常"
+
+    stock_reports.loc[valid_ratio, "ior_status"] = "原始匹配"
+    stock_reports.loc[zero_imputed, "ior_status"] = "条件补零"
+
+    # 13. 将持股比例及匹配状态按原始股票代码×报告期接回日度面板。
+    report_keys = ["StkcdRecall", "ior_report_date"]
+
+    ownership_lookup = stock_reports.set_index(
+        report_keys,
+        verify_integrity=True,
+    )[["ior_reg", "ior_status"]]
+
+    daily_keys = pd.MultiIndex.from_frame(daily[report_keys])
+
+    ownership_daily = ownership_lookup.reindex(daily_keys)
+    ownership_daily.index = daily.index
+
+    # 样本初期尚无可用持股报告期，持股比例保留缺失。
+    no_report = daily["ior_report_date"].isna()
+
+    ownership_daily.loc[
+        no_report, "ior_status"
+    ] = "无可用报告期"
+
+    # 已有可用报告期的观测必须能够匹配到明确的持股处理状态。
+    if ownership_daily["ior_status"].isna().any():
+        raise ValueError("存在未能识别持股匹配状态的公司日。")
+
+    # 将回归用持股比例和匹配状态写入日度面板。
+    daily["ior_reg"] = ownership_daily["ior_reg"]
+    daily["ior_status"] = ownership_daily["ior_status"].astype("category")
+
+    return daily
+
 def write_factor_panel(daily, factor_path, output_path, model, measure):
     """逐块补入50窗收益，核对两窗锚点，并按筛样后的公司日顺序写出。"""
     column_names = {
@@ -1921,6 +2245,7 @@ def write_final_panel(
 
     summary = {
         "stage": 3,
+        "include_fund_ownership": INCLUDE_FUND_OWNERSHIP,
         "cue_definition": definition,
         "cue_label": event_info["cue_label"],
         "marketcap_quantile": event_info["marketcap_quantile"],
@@ -1943,6 +2268,69 @@ def write_final_panel(
         "event_summary_path": str(event_summary_path),
         "output_path": str(output_path),
     }
+
+    # 含公募持股模式禁止覆盖已有正式面板或摘要。
+    if INCLUDE_FUND_OWNERSHIP and (
+        output_path.exists() or summary_path.exists()
+    ):
+        raise FileExistsError(
+            f"含公募持股的正式面板或摘要已存在，请先核对目录：{folder}"
+        )
+    
+    # 公募基金持股匹配审计。
+    if INCLUDE_FUND_OWNERSHIP:
+
+        # 按持股匹配状态统计公司日数、公司数和正提示公司日数。
+        audit_metrics = {
+            "公司日数": ("StkcdRecall", "size"),
+            "公司数": ("StkcdRecall", "nunique"),
+            "正提示公司日数": (CUE_COLUMN, "sum"),
+        }
+
+        status_summary = (
+            daily.groupby("ior_status", observed=True)
+            .agg(**audit_metrics)
+            .reset_index()
+        )
+
+        # 按交易年份及持股匹配状态统计，检查各年度的数据覆盖情况。
+        annual_summary = (
+            daily.groupby(
+                [daily["Trddt"].dt.year.rename("交易年份"), "ior_status"],
+                observed=True,
+            )
+            .agg(**audit_metrics)
+            .reset_index()
+        )
+
+        # 检查各类持股匹配状态是否完整覆盖最终面板。
+        if status_summary["公司日数"].sum() != len(daily):
+            raise ValueError("持股匹配状态统计与最终面板行数不一致。")
+
+        if annual_summary["公司日数"].sum() != len(daily):
+            raise ValueError("持股年度匹配统计与最终面板行数不一致。")
+
+        # 将持股数据来源、构造口径及匹配结果写入审计摘要。
+        summary["fund_ownership"] = {
+            "持股数据来源": str(paths["fund_holdings_path"]),
+            "公司信息来源": str(paths["company_info_path"]),
+            "持股指标": "公募基金持股占流通股比例",
+            "持股单位": "百分数，5.2表示5.2%",
+            "时间匹配规则": "逐交易日匹配代理可用日不晚于当天的最新报告期",
+            "历史代码映射": FUND_CODE_MAP,
+            "缺行处理规则": "报告期已覆盖、证券身份明确且已上市的股票，当期无持仓记录时赋零",
+            "最终保留变量": [
+                "ior_reg",
+                "ior_status",
+                "ior_report_date",
+            ],
+            "持股有效公司日数": int(daily["ior_reg"].notna().sum()),
+            "持股缺失公司日数": int(daily["ior_reg"].isna().sum()),
+            "持股匹配状态统计": status_summary.to_dict("records"),
+            "分年度持股匹配统计": annual_summary.to_dict("records"),
+        }
+
+
     if FACTOR_MODEL is None:
         daily.to_csv(output_path, index=False, encoding="utf-8-sig", date_format="%Y-%m-%d")
         save_summary(summary_path, summary)
@@ -2038,6 +2426,7 @@ def finish_one_definition(
 
     events = read_event_table(event_path)
     daily = load_recalled_daily_panel(root, paths)
+
     daily = add_final_panel_features(
         daily=daily,
         events=events,
@@ -2045,6 +2434,13 @@ def finish_one_definition(
         paths=paths,
         definition=definition,
     )
+
+    # 基准样本筛选完成后，按需合入被提示公司的公募基金持股比例。
+    if INCLUDE_FUND_OWNERSHIP:
+        daily = merge_fund_ownership(
+            daily=daily,
+            paths=paths,
+        )
     return write_final_panel(
         root=root,
         daily=daily,
