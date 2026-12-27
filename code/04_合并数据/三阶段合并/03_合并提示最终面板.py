@@ -4,7 +4,7 @@
 特征调整收益、干扰和盈余惊喜分组、缩尾、基准样本筛选及未来提示变量。
 
 参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
-用 --industry-top-n 指定6、7或8时，只合并所选行业排名口径的面板。
+使用标签收益时，用 --industry-top-n 指定5、6、7或8，只合并所选行业排名口径的面板。
 用 --return-definition 选择因子收益时，默认生成市值90分位面板，
 指定 --industry-top-n 5 时生成行业前5名面板。口径名带 _car 时使用累计异常收益。
 
@@ -26,7 +26,7 @@ import pandas as pd
 START_YEAR = 2005
 END_YEAR = 2025
 REGRESSION_SAMPLE_SPEC = 5
-SINGLE_RUN_TOP_NS = (6, 7, 8)
+SINGLE_RUN_TOP_NS = (5, 6, 7, 8)  # 标签收益支持单独运行的行业排名口径
 FACTOR_INDUSTRY_TOP_N = 5
 CHUNK_SIZE = 250_000
 STAGE_ROOT_NAME = "三阶段合并_提示公司原始市值"
@@ -111,8 +111,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--industry-top-n",
         type=int,
-        choices=(FACTOR_INDUSTRY_TOP_N, *SINGLE_RUN_TOP_NS),
-        help="只生成指定行业排名口径的面板。因子收益可选5，标签收益可选6、7或8。",
+        choices=SINGLE_RUN_TOP_NS,
+        help="只生成指定行业排名口径的面板。因子收益可选5，标签收益可选5、6、7或8。",
     )
 
     parser.add_argument(

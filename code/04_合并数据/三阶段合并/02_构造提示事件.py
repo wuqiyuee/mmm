@@ -20,7 +20,7 @@ import pandas as pd
 
 
 TOP_NS = (2, 4, 5, 10)# 默认会跑行业前2、4、5、10
-SINGLE_RUN_TOP_NS = (6, 7, 8)# 指定后会跑行业前6、7、8
+SINGLE_RUN_TOP_NS = (5, 6, 7, 8)  # 支持单独运行行业前5、6、7、8名
 SUE_DENOMINATOR_MODE = "nonmissing_sue" # 仅使用sue非缺失的合格提示公司作为分母
 TOP_MOVER_MODE = "any"# 历史价格异动强记忆口径
 START_YEAR = 2005

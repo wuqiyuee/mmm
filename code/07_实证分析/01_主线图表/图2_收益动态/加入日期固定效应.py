@@ -12,8 +12,7 @@
 绘制99%、95%、90%置信区间，红点表示10%水平显著。
 每个窗口保存前检查口径和数值完整性。
 
-续算时核验输入面板的路径、大小、修改时间，
-以及脚本、公共算法和依赖版本。
+续算时核验输入面板的路径、大小、修改时间，以及脚本、公共算法和依赖版本。
 面板摘要的路径和内容也纳入计算版本核验。
 旧结果缺少核验信息时须从头估计。
 
@@ -988,11 +987,15 @@ def main() -> None:
     args = CLI_ARGS
 
     run_information = current_run_information()
+    # 断点续算：图2共估计50个收益窗口，每完成一个窗口便保存一次结果。
+    # 默认从头估计；若启动时添加 --resume 参数，则核验历史结果，
+    # 在输入面板、研究口径及计算版本一致的情况下，仅估计尚未完成的窗口。
     existing_rows = load_completed_rows(resume=args.resume)
     completed = {
         int(row["窗口序号"])
         for row in existing_rows
     }
+    # 从全部50个收益窗口中剔除已完成的窗口，得到本次待估计窗口。
     pending = [
         horizon
         for horizon in HORIZONS

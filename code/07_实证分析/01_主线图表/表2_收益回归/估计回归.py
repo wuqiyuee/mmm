@@ -163,6 +163,8 @@ OWNERSHIP_COLUMNS = [
     "ior_report_date",
 ]
 
+IOR_COLUMN = "ior_reg"
+INTERACTION_COLUMN = "cue_x_ior"
 from 图2图3扩展_日期固定效应回归公共模块 import two_way_cluster_covariance
 
 
@@ -338,6 +340,10 @@ def build_table2_coefficient_rows(
             "变量类型": (
                 "线索事件"
                 if variable == cue_col
+                else "公募持股"
+                if variable == IOR_COLUMN
+                else "提示×公募持股"
+                if variable == INTERACTION_COLUMN
                 else "控制变量"
             ),
             "估计状态": status,
@@ -449,7 +455,15 @@ def run_return_regression(
     control_cols = specification["控制变量"]
     fe_names = specification["固定效应"]
 
-    x_cols = [cue_col] + control_cols # 解释变量=提示列+控制列
+    x_cols = [cue_col]# 解释变量=提示列+控制列
+
+    if INCLUDE_OWNERSHIP_INTERACTION:
+        x_cols.extend([
+            IOR_COLUMN,
+            INTERACTION_COLUMN,
+        ])
+
+    x_cols.extend(control_cols)
 
     needed = (
         [outcome, "StkcdRecall", "Trddt", "Filling"] # 保留填充标记供报告样本组成
@@ -696,6 +710,26 @@ def load_selected_main_panel() -> pd.DataFrame:
         data["ior_report_date"] = pd.to_datetime(
             data["ior_report_date"],
             errors="coerce",
+        )
+
+    if INCLUDE_OWNERSHIP_INTERACTION:
+        missing_ownership = int(data[IOR_COLUMN].isna().sum())
+
+        if missing_ownership:
+            data = data.loc[data[IOR_COLUMN].notna()].copy()
+
+        if not np.isfinite(data[IOR_COLUMN].to_numpy()).all():
+            raise ValueError("回归用公募持股比例存在非有限值。")
+
+        data[INTERACTION_COLUMN] = (
+            data[CUE_COLUMN].astype("float32")
+            * data[IOR_COLUMN]
+        ).astype("float32")
+
+        print(
+            f"交互回归删除持股缺失公司日：{missing_ownership:,}条；"
+            f"保留{len(data):,}条。",
+            flush=True,
         )
 
     data["Trddt"] = pd.to_datetime(

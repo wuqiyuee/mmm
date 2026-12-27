@@ -2,8 +2,7 @@
 
 直接读取选定的正式合并面板。
 提示口径、被解释变量口径及合并筛样规格均从面板同名摘要读取。
-回归吸收被提示公司×年度季度固定效应，
-标准误按被提示公司和交易日期双向聚类。
+回归吸收被提示公司×年度季度固定效应，标准误按被提示公司和交易日期双向聚类。
 """
 
 from __future__ import annotations
@@ -131,9 +130,8 @@ NEWS_COLUMNS = [
 
 CONTROL_COLUMNS = OWN_EA_COLUMNS + EVENT_COLUMNS + NEWS_COLUMNS
 
-# 沿用该版本已有的估计年份范围。
-START_YEAR = 2005
-END_YEAR = 2025
+# 回归年份沿用输入面板的全部年份，不再额外筛选。
+# 收益窗口终点为1至50，对应两日至五十一日累计收益。
 HORIZONS = list(range(1, 51))
 
 # 仅重画时读取已有回归结果。
@@ -160,7 +158,7 @@ RESULT_PATH = OUTPUT_DIR / (
 )
 PROGRESS_PATH = OUTPUT_DIR / (
     f"图2_公司季度固定效应_{OUTPUT_TAG}"
-    "_数行者分段新闻_2005至2025年_逐窗口进度.csv"
+    "_数行者分段新闻_逐窗口进度.csv"
 )
 OUTPUT_PATH = OUTPUT_DIR / (
     f"图2_收益动态和长期反转_公司季度固定效应_{OUTPUT_TAG}.png"
@@ -475,14 +473,6 @@ def read_figure2_panel(horizons: list[int]) -> pd.DataFrame:
             raise ValueError(
                 f"{column} 存在无穷值，请核对收益数据。"
             )
-
-    # 沿用该版本原有的估计年份范围。
-    data = data.loc[
-        data["Trddt"].dt.year.between(START_YEAR, END_YEAR)
-    ].copy()
-
-    if data.empty:
-        raise ValueError("指定年份范围内没有可用观测。")
 
     data.drop(columns=["cueDefinition"], inplace=True)
     data["Filling"] = data["Filling"].astype("uint8")
