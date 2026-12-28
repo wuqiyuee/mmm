@@ -56,6 +56,9 @@ if str(MODULE_DIR) not in sys.path:
 
 from 图2图3扩展_日期固定效应回归公共模块 import two_way_cluster_covariance
 
+MERGE_DIR = ROOT / "code" / "04_合并数据" / "三阶段合并"
+if str(MERGE_DIR) not in sys.path:
+    sys.path.insert(0, str(MERGE_DIR))
 from 读取回归面板 import panel_signature, read_panel, read_panel_info
 
 # 一、选择输入面板并读取同名摘要。

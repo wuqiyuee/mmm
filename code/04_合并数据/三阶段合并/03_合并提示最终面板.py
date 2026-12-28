@@ -25,9 +25,9 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-COMMON_DIR = Path(__file__).resolve().parents[2] / "07_实证分析" / "90_公共模块"
-if str(COMMON_DIR) not in sys.path:
-    sys.path.insert(0, str(COMMON_DIR))
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 from 读取回归面板 import (
     CUE_COLUMN, DAY_KEYS, file_stamp, iter_panel_batches, key_bytes, read_panel_info,
@@ -1738,7 +1738,7 @@ def write_final_panel(root, paths, event_path, event_info, blocks, sample_spec):
     output_path = summary_path.with_suffix(".parquet") if save_full else summary_path
 
     # 拼接规则影响最终面板，底表、收益表和事件表各自核对生成逻辑。
-    reader_code = (COMMON_DIR / "读取回归面板.py").read_text(encoding="utf-8")
+    reader_code = (SCRIPT_DIR / "读取回归面板.py").read_text(encoding="utf-8")
     summary = {
         "stage": 3,
         "include_fund_ownership": True,

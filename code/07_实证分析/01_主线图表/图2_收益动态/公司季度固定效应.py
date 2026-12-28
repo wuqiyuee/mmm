@@ -36,9 +36,9 @@ def find_project_root() -> Path:
 
 ROOT = find_project_root()
 
-MODULE_DIR = ROOT / "code" / "07_实证分析" / "90_公共模块"
-if str(MODULE_DIR) not in sys.path:
-    sys.path.insert(0, str(MODULE_DIR))
+MERGE_DIR = ROOT / "code" / "04_合并数据" / "三阶段合并"
+if str(MERGE_DIR) not in sys.path:
+    sys.path.insert(0, str(MERGE_DIR))
 
 from 读取回归面板 import panel_signature, read_panel, read_panel_info
 

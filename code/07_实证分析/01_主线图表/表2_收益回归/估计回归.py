@@ -44,6 +44,9 @@ PROJECT_ROOT = find_project_root()
 COMMON_DIR = PROJECT_ROOT / "code" / "07_实证分析" / "90_公共模块"
 if str(COMMON_DIR) not in sys.path:
     sys.path.insert(0, str(COMMON_DIR))
+MERGE_DIR = PROJECT_ROOT / "code" / "04_合并数据" / "三阶段合并"
+if str(MERGE_DIR) not in sys.path:
+    sys.path.insert(0, str(MERGE_DIR))
 from 读取回归面板 import read_panel, read_panel_info
 
 # 1. 选择本次需要分析的最终面板。
