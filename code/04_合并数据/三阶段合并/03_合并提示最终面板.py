@@ -1,12 +1,9 @@
-"""第三阶段：把统一提示事件表合并到日度面板并生成最终回归面板。
+"""第三阶段：构造共享底表、缩尾收益和提示事件，按需写独立回归面板。
 
-各口径按同一顺序处理日度基础面板、自身公告和公司事件、新闻、提示事件、
-特征调整收益、干扰和盈余惊喜分组、缩尾、基准样本筛选及未来提示变量。
-
-参数、输出路径及筛样规格沿用三阶段设计，主提示资格由第二阶段确定。
-使用标签收益时，用 --industry-top-n 指定5、6、7或8，只合并所选行业排名口径的面板。
-用 --return-definition 选择因子收益时，默认生成市值90分位面板，
-指定 --industry-top-n 5 时生成行业前5名面板。口径名带 _car 时使用累计异常收益。
+本次任务为所选提示口径（含行业排名）×收益口径×筛样规格的全部组合。
+各提示口径均可搭配标签或因子收益。运行前须备齐第二阶段事件表及摘要。
+每个组合保存三表组合摘要，符合顶部保留条件的组合另存独立面板。
+所有口径均带公募持股，持股缺失不参与基准筛样。
 
 CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射至下一交易日。
 """
@@ -14,26 +11,50 @@ CSMAR（国泰安数据库）的Annodt（公告日期）只在非交易日映射
 from __future__ import annotations
 
 import argparse
+import ast
 import gc
+import hashlib
+import inspect
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+COMMON_DIR = Path(__file__).resolve().parents[2] / "07_实证分析" / "90_公共模块"
+if str(COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(COMMON_DIR))
+
+from 读取回归面板 import (
+    CUE_COLUMN, DAY_KEYS, file_stamp, iter_panel_batches, key_bytes, read_panel_info,
+)
 
 
 START_YEAR = 2005
 END_YEAR = 2025
-REGRESSION_SAMPLE_SPEC = 5
-SINGLE_RUN_TOP_NS = (5, 6, 7, 8)  # 标签收益支持单独运行的行业排名口径
-FACTOR_INDUSTRY_TOP_N = 5
+
+# 一、本次运行。每类可填多项，单项保留末尾逗号。两类提示合并后与收益、筛样规格逐一组合。
+CUE_DEFINITIONS = ("size90", "size95", "hs300")  # 市值90分位、95分位、沪深300
+INDUSTRY_TOP_NS = ()  # 每行业入选名额，例如 (4, 5, 6)。仅跑行业时将上一行设为 ()
+RETURN_DEFINITIONS = ("official_labels",)
+SAMPLE_SPECS = (5,)  # 规格5检查公司季度单例，规格6另检查日期单例
+
+# 二、独立面板保留清单。仅对本次运行中符合条件的组合生效。
+KEEP_CUE_DEFINITIONS = ("size90", "size95", "hs300")  # 长期保留的非行业提示口径
+KEEP_INDUSTRY_TOP_NS = (4, 5, 6)  # 长期保留的行业排名口径
+KEEP_RETURN_DEFINITIONS = ("official_labels",)  # 官方标签收益
+KEEP_SAMPLE_SPECS = (5,)  # 长期保留的合并筛样规格
+
+# 三、分批读写和目录设置。
 CHUNK_SIZE = 250_000
 STAGE_ROOT_NAME = "三阶段合并_提示公司原始市值"
 EVENT_ROOT_NAME = "提示事件"
 
-# 是否合入被提示公司的公募基金持股比例。
-INCLUDE_FUND_OWNERSHIP = False
+FINAL_ROOT_NAME = "4_最终回归面板"
 
 # 万得使用现股票代码回溯记录历史持仓。
 # 以下五组对应关系已结合国泰安公司资料及实际持仓数据核对。
@@ -51,9 +72,6 @@ FUND_CODE_MAP = {
 # 当前基础样本中的600018始于2007-10-26，均对应新上港集团。
 # 若未来扩大历史样本范围，须根据报告期及上市主体单独匹配。
 
-
-# 本次使用的被解释变量口径。
-RETURN_DEFINITION = "self_built_labels"
 
 # 依次为输出口径名称、上游文件名或前缀、因子模型、因子收益指标。
 # 标签收益没有因子模型和因子收益指标。
@@ -80,11 +98,11 @@ RETURN_SETTINGS = {
     "self_ff5_car": ("自算五因子CAR", "基础样本", "ff5", "car"),
 }
 RECALL_DATE_KEYS = ["StkcdRecall", "Trddt"]
-CUE_COLUMN = "quarterLag1size90plus"
 BASELINE_HORIZONS = (1, 10)  # 两日和十一日窗口共同决定基准样本。
 
-# 直接运行时，命令行参数覆盖顶部默认设置。
-if __name__ == "__main__":
+
+def parse_args():
+    """命令行按维度覆盖顶部参数，单项和多项使用相同的入口。"""
     parser = argparse.ArgumentParser(
         description="按选定的被解释变量口径、筛样规格和提示口径生成最终面板。"
     )
@@ -92,7 +110,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--return-definition",
         choices=tuple(RETURN_SETTINGS),
-        default=RETURN_DEFINITION,
+        nargs="+",
         help=(
             "被解释变量口径。self_built_labels 和 official_labels 为自算和官方标签收益；"
             "official_ff3、official_ff5、self_ff3、self_ff5 为国泰安及自算的三因子、五因子"
@@ -104,41 +122,26 @@ if __name__ == "__main__":
         "--sample-spec",
         type=int,
         choices=(5, 6),
-        default=REGRESSION_SAMPLE_SPEC,
+        nargs="+",
         help="合并阶段的回归样本筛选规格。",
     )
 
     parser.add_argument(
-        "--industry-top-n",
-        type=int,
-        choices=SINGLE_RUN_TOP_NS,
-        help="只生成指定行业排名口径的面板。因子收益可选5，标签收益可选5、6、7或8。",
+        "--cue-definition", nargs="+", choices=("size90", "size95", "hs300"),
+        help="指定一个或多个非行业提示口径，可与行业名额同时使用。",
+    )
+    parser.add_argument(
+        "--industry-top-n", type=int, nargs="+",
+        help="指定一个或多个行业排名名额，例如 4 5 6。单独指定时仅处理行业口径。",
     )
 
     parser.add_argument(
         "--include-fund-ownership",
         action="store_true",
-        default=INCLUDE_FUND_OWNERSHIP,
-        help="合入公募基金持股变量，输出到独立的含公募持股面板目录。",
+        help="兼容旧命令，公共底表已统一合入公募基金持股。",
     )
 
-    cli_args = parser.parse_args()
-
-    RETURN_DEFINITION = cli_args.return_definition
-    REGRESSION_SAMPLE_SPEC = cli_args.sample_spec
-    INCLUDE_FUND_OWNERSHIP = cli_args.include_fund_ownership
-
-
-FINAL_ROOT_NAME = (
-    "最终面板_含公募持股"
-    if INCLUDE_FUND_OWNERSHIP
-    else "最终面板"
-)
-if RETURN_DEFINITION not in RETURN_SETTINGS:
-    raise ValueError(f"无法识别被解释变量口径：{RETURN_DEFINITION}")
-
-RETURN_LABEL, RETURN_FILE, FACTOR_MODEL, FACTOR_RETURN_MEASURE = RETURN_SETTINGS[RETURN_DEFINITION]
-
+    return parser.parse_args()
 
 
 def find_root() -> Path:
@@ -149,7 +152,7 @@ def find_root() -> Path:
 
 
 def build_stage_paths(root: Path) -> dict:
-    """列出第三阶段直接读取的正式数据文件。"""
+    """列出各收益口径共用的正式输入。"""
     paths = {
         "TRD_Dalyr_DGTW_path": root / "中间结果/01_清洗后样本/DGTW构建用个股日度面板.csv",
         "eligibility_path": root / "中间结果/01_清洗后样本/基础清洗后个股日度样本索引_td.csv",
@@ -160,30 +163,35 @@ def build_stage_paths(root: Path) -> dict:
         "AES_AEV_controls_path": root / "中间结果/02_变量构造结果/3分段新闻_AES_AEV/DATAGO_分段新闻_真实交易日控制变量.csv",
     }
 
-    if INCLUDE_FUND_OWNERSHIP:
-        # 公募持股报告期表：股票代码、报告期、代理可用日和原始比例。
-        paths["fund_holdings_path"] = root / (
-            "中间结果/02_变量构造结果/公募基金持股/"
-            "万得公募基金持股_报告期.csv"
-        )
+    # 公募持股报告期表：股票代码、报告期、代理可用日和原始比例。
+    paths["fund_holdings_path"] = root / (
+        "中间结果/02_变量构造结果/公募基金持股/"
+        "万得公募基金持股_报告期.csv"
+    )
 
-        # 公司文件：用于核对历史证券身份及报告期末上市资格。
-        paths["company_info_path"] = root / (
-            "input/CSMAR/"
-            "公司文件(1990-12-10至2026-08-21)/TRD_Co.csv"
-        )
+    # 公司文件：用于核对历史证券身份及报告期末上市资格。
+    paths["company_info_path"] = root / (
+        "input/CSMAR/"
+        "公司文件(1990-12-10至2026-08-21)/TRD_Co.csv"
+    )
 
-    if FACTOR_MODEL is None:
-        paths["adjusted_return_path"] = (
-            root / "中间结果/02_变量构造结果/1DGTW特征调整收益率" / RETURN_FILE
-        )
-    else:
-        factor_dir = root / "中间结果/02_变量构造结果/因子调整收益率"
-        factor_filename = f"{RETURN_FILE}三因子和五因子调整收益"
-        paths["adjusted_return_path"] = factor_dir / f"{factor_filename}_两日和十一日.csv"
-        full_window_suffix = "CAR_50窗" if FACTOR_RETURN_MEASURE == "car" else "50窗"
-        paths["factor_full_return_path"] = factor_dir / f"{factor_filename}_{full_window_suffix}.csv.gz"
     return paths
+
+
+def build_return_paths(root: Path, return_definition: str) -> dict:
+    """只定位当前收益所需的上游文件。"""
+    _, filename, model, measure = RETURN_SETTINGS[return_definition]
+    folder = root / "中间结果/02_变量构造结果"
+    if model is None:
+        return {"adjusted_return_path": folder / "1DGTW特征调整收益率" / filename}
+
+    factor_dir = folder / "因子调整收益率"
+    prefix = f"{filename}三因子和五因子调整收益"
+    suffix = "CAR_50窗" if measure == "car" else "50窗"
+    return {
+        "adjusted_return_path": factor_dir / f"{prefix}_两日和十一日.csv",
+        "factor_full_return_path": factor_dir / f"{prefix}_{suffix}.csv.gz",
+    }
 
 
 def stage_root(root: Path) -> Path:
@@ -208,243 +216,19 @@ def normalize_stock_code(x: object) -> str:
     return f"{int(float(s)):06d}"
 
 
-def union_pipe_values(values):
-    """合并以竖线分隔的来源标识，去重后按升序保留。"""
-    tokens = set()
-    for value in values.dropna():
-        tokens.update(token for token in str(value).split("|") if token)
-    return "|".join(sorted(tokens))
-
-
-def sue_denominator_agg_specs():
-    """返回三种 SUE 的非缺失 cue 数量和市值加总规则。"""
-    specs = {}
-    for sue_id in [1, 2, 3]:
-        specs[f"sumSue{sue_id}ValidCueCountLag1S90p"] = (
-            f"validSue{sue_id}CueLag1S90p",
-            "sum",
-        )
-        specs[f"sumSue{sue_id}ValidCueMarketCapLag1S90p"] = (
-            f"validSue{sue_id}CueMarketCapLag1S90p",
-            "sum",
-        )
-    return specs
-
-
-def build_pattern_cue_agg_specs(data_columns):
-    """根据输入字段，构造求和与最大值聚合规则。"""
-
-    agg_dict = {
-        # 所选主组和三个真实市值辅助组的提示数量。
-        "nrCuesLag1S90p": ("quarterLag1size90plus", "sum"),
-        "nrCuesLag1S5090": ("quarterLag1size50_90", "sum"),
-        "nrCuesLag1S1050": ("quarterLag1size10_50", "sum"),
-        "nrCuesLag1S10m": ("quarterLag1size10minus", "sum"),
-
-        # 盈余惊喜的等权分子。
-        "sumSue1Lag1S90p": ("sue1Lag1S90p", "sum"),
-        "sumSue2Lag1S90p": ("sue2Lag1S90p", "sum"),
-        "sumSue3Lag1S90p": ("sue3Lag1S90p", "sum"),
-
-        # 盈余惊喜的市值加权分子。
-        "sumSue1Lag1XmarketCapS90p": (
-            "sue1Lag1XmarketCapS90p", "sum"
-        ),
-        "sumSue2Lag1XmarketCapS90p": (
-            "sue2Lag1XmarketCapS90p", "sum"
-        ),
-        "sumSue3Lag1XmarketCapS90p": (
-            "sue3Lag1XmarketCapS90p", "sum"
-        ),
-
-        # 市值分母。
-        "sumMarketCap_Minus3Lag1S90p": (
-            "marketCap_Minus3Lag1S90p", "sum"
-        ),
-        "sumMarketCap_Minus3Lag1S5090": (
-            "marketCap_Minus3Lag1S5090", "sum"
-        ),
-
-        # 历史共同公告数量的等权分子。
-        "sumNrFirmsAnnLag1S90p": (
-            "nrFirmsAnnLag1S90p", "sum"
-        ),
-        "sumNrFirmsAnnLag1S5090": (
-            "nrFirmsAnnLag1S5090", "sum"
-        ),
-
-        # 历史共同公告数量的市值加权分子。
-        "sumNrFirmsAnnLag1XmarketCapS90p": (
-            "nrFirmsAnnLag1XmarketCapS90p", "sum"
-        ),
-        "sumNrFirmsAnnLag1XmarketCapS5090": (
-            "nrFirmsAnnLag1XmarketCapS5090", "sum"
-        ),
-    }
-
-    # 加入三种盈余惊喜各自的有效提示数量和有效市值。
-    agg_dict.update(sue_denominator_agg_specs())
-
-    # 所选主提示的实际报告来源及来源专属盈余惊喜，供后续核查。
-    agg_dict["cueReportSourcesLag1S90p"] = (
-        "lag1CueReportSourcesS90p", union_pipe_values
-    )
-    for anchor in ["Annual", "Q1"]:
-        flag = f"lag1{anchor}Anchorsize90plus"
-        agg_dict[f"nrCuesLag1{anchor}S90p"] = (flag, "sum")
-        for sue_id in [1, 2, 3]:
-            prefix = f"sue{sue_id}{anchor}Anchor"
-            agg_dict[f"sumSue{sue_id}{anchor}AnchorLag1S90p"] = (
-                f"{prefix}Lag1S90p", "sum"
-            )
-            agg_dict[f"sumSue{sue_id}{anchor}AnchorValidCueLag1S90p"] = (
-                f"{prefix}ValidCueLag1S90p", "sum"
-            )
-
-    max_cols = [
-        # 基础提示标记。
-        "quarterLag1size90plus",
-        "quarterLag1size50_90",
-        "quarterLag1size10_50",
-        "quarterLag1size10minus",
-        "lag1AnnualAnchorsize90plus",
-        "lag1Q1Anchorsize90plus",
-
-        # 历史注意力和成交量标记。
-        "lag1hiAEVsize90plus",
-        "lag1hiavolsize90plus",
-        "lag1hiavolSsize90plus",
-        "lag1hiAEVsize50_90",
-        "lag1hiavolsize50_90",
-        "lag1hiavolSsize50_90",
-
-        # 历史高绝对盈余惊喜。
-        "lag1hi_sue1_abssize90plus",
-        "lag1hi_sue2_abssize90plus",
-        "lag1hi_sue3_abssize90plus",
-        "lag1hi_sue1_abssize50_90",
-        "lag1hi_sue2_abssize50_90",
-        "lag1hi_sue3_abssize50_90",
-
-        # 历史双方正向盈余惊喜。
-        "lag1sue1possize90plus",
-        "lag1sue2possize90plus",
-        "lag1sue3possize90plus",
-        "lag1sue1possize50_90",
-        "lag1sue2possize50_90",
-        "lag1sue3possize50_90",
-
-        # 历史双方负向盈余惊喜。
-        "lag1sue1negsize90plus",
-        "lag1sue2negsize90plus",
-        "lag1sue3negsize90plus",
-        "lag1sue1negsize50_90",
-        "lag1sue2negsize50_90",
-        "lag1sue3negsize50_90",
-
-        # 历史双方极端正向盈余惊喜。
-        "lag1hi_sue1_possize90plus",
-        "lag1hi_sue2_possize90plus",
-        "lag1hi_sue3_possize90plus",
-        "lag1hi_sue1_possize50_90",
-        "lag1hi_sue2_possize50_90",
-        "lag1hi_sue3_possize50_90",
-
-        # 历史双方极端负向盈余惊喜。
-        "lag1hi_sue1_negsize90plus",
-        "lag1hi_sue2_negsize90plus",
-        "lag1hi_sue3_negsize90plus",
-        "lag1hi_sue1_negsize50_90",
-        "lag1hi_sue2_negsize50_90",
-        "lag1hi_sue3_negsize50_90",
-
-        # 历史价格异动，具体口径由配置决定。
-        "lag1topMoversize90plus",
-        "lag1topMoversize50_90",
-    ]
-
-    for col in max_cols:
-        if col in data_columns:
-            agg_dict[col] = (col, "max")
-
-    return agg_dict
-
-
 def load_pattern_daily_panel(daily_panel_path):
-    """读取个股日度面板，标准化股票代码并重命名收益变量。"""
-
-    forward_return_cols = [
-        f"raw_ret_t_t{i}"
-        for i in range(1, 51)
-    ]
-
-    base_return_cols = [
-        "raw_ret_tm3",
-        "raw_ret_tm2",
-        "raw_ret_tm1",
-        "raw_ret_t",
-    ]
-
-    daily_panel = pd.read_csv(
+    """从上游宽表仅读取公司日键、填充状态、年份和前三日市值。"""
+    daily = pd.read_csv(
         daily_panel_path,
-        encoding="utf-8",
-        usecols=(
-            [
-                "Stkcd",
-                "td",
-                "Trddt",
-                "Filling",
-                "year",
-                "mktcap_tm3",
-            ]
-            + base_return_cols
-            + forward_return_cols
-        ),
-        dtype=(
-            {
-                "Stkcd": "string",
-                "td": "int32",
-                "Filling": "float32",
-                "year": "float32",
-                "mktcap_tm3": "float32",
-            }
-            | {
-                column: "float32"
-                for column in base_return_cols + forward_return_cols
-            }
-        ),
+        usecols=["Stkcd", "td", "Trddt", "Filling", "year", "mktcap_tm3"],
+        dtype={
+            "Stkcd": "string", "td": "int32", "Filling": "float32",
+            "year": "float32", "mktcap_tm3": "float32",
+        },
         parse_dates=["Trddt"],
     )
-
-    daily_panel["Stkcd"] = (
-        daily_panel["Stkcd"]
-        .apply(normalize_stock_code)
-    )
-
-    # 日度面板在后续全部按被提示公司命名。
-    daily_panel = (
-        daily_panel
-        .rename(columns={"Stkcd": "StkcdRecall"})
-        .drop(columns=["IndustryCode"], errors="ignore")
-    )
-
-    raw_return_rename = {
-        "raw_ret_tm3": "return_tm3_Recall",
-        "raw_ret_tm2": "return_tm2_Recall",
-        "raw_ret_tm1": "return_tm1_Recall",
-        "raw_ret_t": "return_t_Recall",
-    }
-
-    raw_return_rename.update({
-        f"raw_ret_t_t{i}": f"return_t_tp{i}_Recall"
-        for i in range(1, 51)
-    })
-
-    daily_panel = daily_panel.rename(
-        columns=raw_return_rename
-    )
-
-    return daily_panel
+    daily["Stkcd"] = daily["Stkcd"].apply(normalize_stock_code)
+    return daily.rename(columns={"Stkcd": "StkcdRecall"})
 
 
 def add_own_earnings_announcement_flag(
@@ -874,170 +658,6 @@ def merge_news_controls(daily_panel, news_path):
     return daily_panel
 
 
-def merge_pattern_cue_events(
-    daily_panel,
-    cue_events_path,
-    cue_events=None,
-):
-    """合并提示事件指标，保持被提示公司与交易日层面的行粒度。"""
-
-    # 传入事件表时直接使用；未传入时读取已保存文件。
-    if cue_events is None:
-        cue_panel = pd.read_csv(
-            cue_events_path,
-            encoding="utf-8-sig",
-            parse_dates=["date"],
-            dtype={"StkcdRecall": "string"},
-        )
-        cue_panel["StkcdRecall"] = (
-            cue_panel["StkcdRecall"]
-            .apply(normalize_stock_code)
-        )
-
-        # 从已保存的沪深300事件表读取时，恢复内部计算列名。
-        # 以季度关系或历史机制开头的列使用规模后缀，其余汇总列使用主组后缀。
-        if "cueDefinition" in cue_panel.columns:
-            definitions = cue_panel["cueDefinition"].dropna().unique()
-            if len(definitions) != 1 or definitions[0] not in {"size90", "hs300"}:
-                raise ValueError("提示事件表没有唯一、有效的提示口径标记。")
-            if definitions[0] == "hs300":
-                rename_columns = {}
-                for col in cue_panel.columns:
-                    if "HS300" in col:
-                        suffix = "size90plus" if col.startswith(("quarterLag", "lag")) else "S90p"
-                        rename_columns[col] = col.replace("HS300", suffix)
-                cue_panel = cue_panel.rename(columns=rename_columns)
-    else:
-        cue_panel = cue_events.copy()
-
-    daily_panel["Trddt"] = pd.to_datetime(
-        daily_panel["Trddt"]
-    )
-    cue_panel["date"] = pd.to_datetime(
-        cue_panel["date"]
-    )
-
-    # 检查日度主面板唯一性。
-    duplicate_main = daily_panel.duplicated(
-        ["StkcdRecall", "Trddt"]
-    ).sum()
-
-    print("日度主面板重复键数量：", duplicate_main)
-
-    if duplicate_main != 0:
-        raise ValueError(
-            "日度主面板在被提示公司与交易日层面不唯一。"
-        )
-
-    # 检查聚合事件表唯一性。
-    duplicate_cue = cue_panel.duplicated(
-        ["StkcdRecall", "date"]
-    ).sum()
-
-    print("提示事件表重复键数量：", duplicate_cue)
-
-    if duplicate_cue != 0:
-        raise ValueError(
-            "提示事件表在被提示公司与事件交易日层面不唯一。"
-        )
-
-    print("提示事件表记录数：", len(cue_panel))
-
-    daily_panel = daily_panel.merge(
-        cue_panel,
-        left_on=["StkcdRecall", "Trddt"],
-        right_on=["StkcdRecall", "date"],
-        how="left",
-        validate="one_to_one",
-    )
-
-    matched_cue_count = (
-        daily_panel["date"].notna().sum()
-    )
-
-    print(
-        "能匹配到日度主面板的事件表记录数：",
-        matched_cue_count,
-    )
-    print(
-        "无法匹配到日度主面板的事件表记录数：",
-        len(cue_panel) - matched_cue_count,
-    )
-
-    del cue_panel
-
-    # 主面板已有交易日期，删除合并带入的日期别名。
-    daily_panel = daily_panel.drop(
-        columns=["date"],
-        errors="ignore",
-    )
-
-    print("合并提示事件后的表结构：", daily_panel.shape)
-    print(
-        "合并后被提示公司与交易日重复键数量：",
-        daily_panel.duplicated(
-            ["StkcdRecall", "Trddt"]
-        ).sum(),
-    )
-
-    return daily_panel
-
-
-def fill_pattern_cue_indicators(daily_panel):
-    """将提示标记和提示数量的缺失填0，保留连续指标的缺失。"""
-
-    # 当前聚合规则中的最大值项，全部是0/1提示标记。
-    # 复用同一份清单，且只处理当前表中已有的列。
-    agg_specs = build_pattern_cue_agg_specs(
-        daily_panel.columns
-    )
-
-    cue_dummy_cols = [
-        col
-        for col, (_, aggregation) in agg_specs.items()
-        if aggregation == "max"
-    ]
-
-    daily_panel[cue_dummy_cols] = (
-        daily_panel[cue_dummy_cols]
-        .fillna(0)
-        .astype("int8")
-    )
-
-    print("提示标记缺失值已设为0")
-    print(
-        daily_panel[cue_dummy_cols]
-        .sum()
-        .sort_values(ascending=False)
-        .head(20)
-    )
-
-    cue_count_cols = [
-        "nrCuesLag1S90p",
-        "nrCuesLag1S5090",
-        "nrCuesLag1S1050",
-        "nrCuesLag1S10m",
-        "nrCuesLag1AnnualS90p",
-        "nrCuesLag1Q1S90p",
-    ]
-
-    cue_count_cols = [
-        col for col in cue_count_cols
-        if col in daily_panel.columns
-    ]
-
-    daily_panel[cue_count_cols] = (
-        daily_panel[cue_count_cols]
-        .fillna(0)
-    )
-    if "cueReportSourcesLag1S90p" in daily_panel.columns:
-        daily_panel["cueReportSourcesLag1S90p"] = (
-            daily_panel["cueReportSourcesLag1S90p"].fillna("")
-        )
-
-    return daily_panel
-
-
 def merge_adjusted_returns(
     daily_panel,
     adjusted_return_path,
@@ -1056,21 +676,12 @@ def merge_adjusted_returns(
         for i in range(1, 51)
     ]
 
+    return_columns = base_return_cols + forward_return_cols
     adjusted_returns = pd.read_csv(
         adjusted_return_path,
         encoding="utf-8-sig",
-        dtype=(
-            {
-                "Stkcd": "string",
-                "portfolioNumber": "float32",
-            }
-            | {
-                column: "float32"
-                for column in (
-                    base_return_cols + forward_return_cols
-                )
-            }
-        ),
+        usecols=["Stkcd", "Trddt", *return_columns],
+        dtype={"Stkcd": "string", **dict.fromkeys(return_columns, "float32")},
         parse_dates=["Trddt"],
     )
 
@@ -1092,21 +703,7 @@ def merge_adjusted_returns(
         for i in range(1, 51)
     })
 
-    adjusted_returns = adjusted_returns.rename(
-        columns=return_rename
-    )
-
-    keep_adj_cols = (
-        ["StkcdRecall", "Trddt", "portfolioNumber"]
-        + [
-            col for col in adjusted_returns.columns
-            if col.startswith("chAdjreturn_")
-        ]
-    )
-
-    adjusted_returns = (
-        adjusted_returns[keep_adj_cols].copy()
-    )
+    adjusted_returns.rename(columns=return_rename, inplace=True)
 
     duplicate_count = adjusted_returns.duplicated(
         ["StkcdRecall", "Trddt"]
@@ -1395,39 +992,6 @@ def compute_pattern_winsor_limits(daily_panel, p=0.01):
     return winsor_limits, winsor_source_cols
 
 
-def prepare_pattern_baseline_inputs(daily_panel, winsor_limits):
-    """准备基准回归所需的缩尾因变量和季度标识，并整理表结构。"""
-
-    if winsor_limits:
-        print("[基准变量] 开始生成两个基准因变量的缩尾列。", flush=True)
-    # 使用已经算好的阈值，先生成两个基准因变量的缩尾列。
-    for col in [
-        "chAdjreturn_t_tp1_Recall",
-        "chAdjreturn_t_tp10_Recall",
-    ]:
-        if col in winsor_limits:
-            add_winsor_col(
-                df=daily_panel,
-                col=col,
-                winsor_limits=winsor_limits,
-            )
-
-    print("[基准变量] 开始生成季度标识。", flush=True)
-    # 生成日历季度和年度—季度固定效应标识。
-    daily_panel["quarter"] = daily_panel["Trddt"].dt.quarter
-    daily_panel["yearQuarter"] = (
-        daily_panel["Trddt"].dt.to_period("Q")
-    )
-    print("[基准变量] 季度及年度季度标识生成完成。", flush=True)
-
-    print(
-        "[基准变量] 基准变量准备完成，整表整理将在样本筛选后进行。",
-        flush=True,
-    )
-
-    return daily_panel
-
-
 def baseline_regression_sample_mask(
     df,
     dep_col,
@@ -1519,10 +1083,9 @@ def baseline_regression_sample_mask(
     return result
 
 
-# 两轮基准回归共用提示变量、自身公告窗口、其他公告及新闻控制变量。
+# 两轮基准回归共用自身公告窗口、其他公告及新闻控制变量。
 BASELINE_RHS = (
-    [CUE_COLUMN]
-    + [f"ownEA_tm{i}" for i in range(10, 0, -1)]
+    [f"ownEA_tm{i}" for i in range(10, 0, -1)]
     + ["ownEA"]
     + [f"ownEA_tp{i}" for i in range(1, 11)]
     + [
@@ -1568,188 +1131,12 @@ def filter_pattern_baseline_sample(
     return daily_panel
 
 
-def add_remaining_pattern_winsor_cols(
-    daily_panel,
-    winsor_source_cols,
-    winsor_limits,
-):
-    """使用筛选前计算的阈值，补生成其余缩尾列。"""
-
-    print("基准样本筛选后补生成其余缩尾变量......", flush=True)
-
-    for col in winsor_source_cols:
-        w_col = f"{col}_w"
-
-        if (
-            col in daily_panel.columns
-            and w_col not in daily_panel.columns
-        ):
-            add_winsor_col(
-                df=daily_panel,
-                col=col,
-                winsor_limits=winsor_limits,
-            )
-
-    print(
-        "最终同时进入两个基准回归的样本量：",
-        len(daily_panel),
-    )
-    print(
-        "最终提示事件数量：",
-        daily_panel["quarterLag1size90plus"].sum(),
-    )
-
-    return daily_panel
-
-
-def add_future_pattern_cue_flags(daily_panel):
-    """根据筛选后保留的基准提示事件，生成未来十个交易日标记。"""
-
-    # 检查被提示公司与交易日序号的组合是否唯一。
-    duplicate_count = daily_panel.duplicated(
-        ["StkcdRecall", "td"]
-    ).sum()
-
-    print(
-        "构造未来提示标记前的重复记录数：",
-        duplicate_count,
-    )
-
-    if duplicate_count != 0:
-        raise ValueError(
-            "被提示公司与交易日序号的组合不唯一，"
-            "不能构造未来提示标记。"
-        )
-
-    # 提取最终基准样本中保留的提示事件日。
-    cue_days = (
-        daily_panel.loc[
-            daily_panel["quarterLag1size90plus"].eq(1),
-            ["StkcdRecall", "td"],
-        ]
-        .drop_duplicates()
-        .copy()
-    )
-
-    print("基准提示事件数：", len(cue_days))
-
-    for i in range(1, 11):
-        # 将事件日序号减去偏移量，匹配到事件发生前的日期。
-        future_cue = cue_days.copy()
-        future_cue["td"] = future_cue["td"] - i
-
-        future_cue = (
-            future_cue
-            .drop_duplicates(["StkcdRecall", "td"])
-            .assign(**{f"cue_tp{i}": 1})
-        )
-
-        daily_panel = daily_panel.merge(
-            future_cue,
-            on=["StkcdRecall", "td"],
-            how="left",
-            validate="1:1",
-        )
-
-        daily_panel[f"cue_tp{i}"] = (
-            daily_panel[f"cue_tp{i}"]
-            .fillna(0)
-            .astype("int8")
-        )
-
-    print("未来提示事件标记生成完成。")
-    print(
-        daily_panel[
-            [f"cue_tp{i}" for i in range(1, 11)]
-        ].sum()
-    )
-
-    return daily_panel
-
-
-def clean_pattern_final_columns(daily_panel):
-    """确认核心原始收益率列齐全，再删除最终输出不需要的中间列。"""
-
-    expected_return_cols = (
-        [
-            "return_tm3_Recall",
-            "return_tm2_Recall",
-            "return_tm1_Recall",
-            "return_t_Recall",
-        ]
-        + [
-            f"return_t_tp{i}_Recall"
-            for i in range(1, 51)
-        ]
-    )
-
-    missing_return_cols = [
-        col
-        for col in expected_return_cols
-        if col not in daily_panel.columns
-    ]
-
-    if missing_return_cols:
-        raise ValueError(
-            "请先完成核心原始收益率列的重命名，再清理辅助列。"
-            f" 当前缺少：{missing_return_cols[:10]}"
-        )
-
-    drop_cols_final = [
-        # 新闻水平指标，最终保留四个新闻变化控制变量。
-        "AES",
-        "AEV",
-
-        # 规模和干扰分组的中间列，最终保留对应标记。
-        "marketCap_Minus3_Recall_medGr",
-        "interferenceGroupEWLag1S90p",
-        "interferenceGroupEWLag1S5090",
-        "interferenceGroupVWLag1S90p",
-        "interferenceGroupVWLag1S5090",
-
-        # 日度面板和特征调整收益率构造中的辅助字段。
-        "ret",
-        "retn",
-        "Markettype",
-        "size",
-        "sizew",
-        "trade_days_1m",
-        "trade_days_1y",
-        "mktcap_tm3",
-        "float_mktcap_tm3",
-        "mktcap_tm3_valid",
-        "float_mktcap_tm3_valid",
-        "portfolioNumber",
-    ]
-
-    # 删除原始收益率旧前缀下剩余的辅助字段。
-    drop_cols_final += [
-        col
-        for col in daily_panel.columns
-        if col.startswith("raw_ret_")
-    ]
-
-    drop_cols_final = list(dict.fromkeys(drop_cols_final))
-
-    drop_cols_existing = [
-        col
-        for col in drop_cols_final
-        if col in daily_panel.columns
-    ]
-
-    print("最终输出前删除中间变量数量：", len(drop_cols_existing))
-    print(drop_cols_existing)
-
-    return daily_panel.drop(columns=drop_cols_existing)
-
-
 def read_event_table(path: Path) -> pd.DataFrame:
     if not path.is_file():
         raise FileNotFoundError(f"缺少第二阶段提示事件表：{path}")
     events = pd.read_csv(
         path,
         encoding="utf-8-sig",
-        usecols=["StkcdRecall", "date", CUE_COLUMN] if FACTOR_MODEL is not None else None,
         parse_dates=["date"],
         dtype={"StkcdRecall": "string"},
     )
@@ -1760,44 +1147,28 @@ def read_event_table(path: Path) -> pd.DataFrame:
     return events
 
 
-def load_recalled_daily_panel(root: Path, paths: dict) -> pd.DataFrame:
-    # 因子收益面板直接从基础公司日起步，后面用两窗表检查覆盖。
-    base_columns = ["Stkcd", "td", "Trddt"]
-    if FACTOR_MODEL is not None:
-        base_columns.append("Filling")
-    base_path = paths["eligibility_path"]
-    base_parts = []
-    for chunk in pd.read_csv(
-        base_path,
-        usecols=base_columns,
-        dtype={"Stkcd": "string"},
+def build_base(paths: dict) -> pd.DataFrame:
+    """以资格索引为准，核对标签与因子口径的公司日键、填充状态完全一致。"""
+    base = pd.read_csv(
+        paths["eligibility_path"],
+        usecols=["Stkcd", "td", "Trddt", "Filling"],
+        dtype={"Stkcd": "string", "td": "int32", "Filling": "float32"},
         parse_dates=["Trddt"],
-        chunksize=CHUNK_SIZE,
         encoding="utf-8-sig",
-    ):
-        selected = chunk.loc[
-            chunk["Trddt"].dt.year.between(START_YEAR, END_YEAR),
-            base_columns,
-        ].copy()
-        if not selected.empty:
-            base_parts.append(selected)
-    if not base_parts:
-        raise ValueError("指定年份没有被提示公司基础样本记录。")
-    base = pd.concat(base_parts, ignore_index=True)
-    base["StkcdRecall"] = base["Stkcd"].apply(normalize_stock_code)
-    base = base.drop(columns=["Stkcd"])
-    if base.duplicated(["StkcdRecall", "td"]).any():
-        raise ValueError("被提示公司基础样本索引的公司日键重复。")
-    if FACTOR_MODEL is None:
-        daily = load_pattern_daily_panel(paths["TRD_Dalyr_DGTW_path"]).merge(
-            base,
-            on=["StkcdRecall", "td", "Trddt"],
-            how="inner",
-            validate="1:1",
-        )
-    else:
-        daily = base
-    del base, base_parts
+    )
+    base = base.loc[base["Trddt"].dt.year.between(START_YEAR, END_YEAR)].copy()
+    base["StkcdRecall"] = base.pop("Stkcd").apply(normalize_stock_code)
+    if base.empty or base.duplicated(DAY_KEYS).any() or base.duplicated(RECALL_DATE_KEYS).any():
+        raise ValueError("被提示公司基础样本为空或公司日键重复。")
+    daily = base.merge(
+        load_pattern_daily_panel(paths["TRD_Dalyr_DGTW_path"]),
+        on=[*DAY_KEYS, "Trddt", "Filling"],
+        how="inner",
+        validate="1:1",
+    )
+    if len(daily) != len(base):
+        raise ValueError("标签日度面板与基础样本的公司日或填充状态不一致，无法共享底表。")
+    del base
     daily = add_own_earnings_announcement_flag(
         daily_panel=daily,
         report_path=paths["IAR_Rept_path"],
@@ -1814,67 +1185,47 @@ def load_recalled_daily_panel(root: Path, paths: dict) -> pd.DataFrame:
         daily_panel=daily,
         news_path=paths["AES_AEV_controls_path"],
     )
-    return daily
+    daily = add_recalled_firm_size_group(daily)
+    daily = daily.drop(columns=["mktcap_tm3", "marketCap_Minus3_Recall_medGr", "AES", "AEV"])
+    daily["quarter"] = daily["Trddt"].dt.quarter
+    daily["yearQuarter"] = daily["Trddt"].dt.to_period("Q").astype("string")
+    daily = daily.sort_values(DAY_KEYS, ignore_index=True)
+    return merge_fund_ownership(daily, paths)
 
 
-def add_final_panel_features(
-    daily: pd.DataFrame,
-    events: pd.DataFrame,
-    event_path: Path,
-    paths: dict,
-    definition: str,
-) -> pd.DataFrame:
-    """按原文顺序把提示事件和最终回归变量加入日度面板。"""
-    daily = merge_pattern_cue_events(
-        daily_panel=daily,
-        cue_events_path=event_path,
-        cue_events=events,
-    )
-    daily = fill_pattern_cue_indicators(daily)
-    if FACTOR_MODEL is not None:
-        # 表2和图2只需要提示、控制和因子调整收益，先用两窗筛基准样本。
-        daily = daily[[*RECALL_DATE_KEYS, "Filling", *BASELINE_RHS]].copy()
-        daily = merge_factor_baseline_returns(
-            daily, paths["adjusted_return_path"], FACTOR_MODEL, FACTOR_RETURN_MEASURE,
-        )
-        daily = prepare_pattern_baseline_inputs(daily, winsor_limits={})
-        daily = filter_pattern_baseline_sample(daily, regression_sample_spec=REGRESSION_SAMPLE_SPEC)
-        if daily.empty:
-            raise ValueError(f"{definition}筛样后没有观测。")
-        return daily.drop(columns=["quarter", "yearQuarter"]).sort_values(
-            RECALL_DATE_KEYS, ignore_index=True,
-        )
-
-    daily = merge_adjusted_returns(
-        daily_panel=daily,
-        adjusted_return_path=paths["adjusted_return_path"],
-    )
-    daily = add_interference_groups(daily)
-    daily = add_sue_cue_quantiles(daily)
-    daily = add_recalled_firm_size_group(daily)# 按年分大小公司；注意 t-3 市值缺失行在 smallFirm 中会被置 0，表 4 筛大公司组时须额外排除市值缺失
-    winsor_limits, winsor_source_cols = compute_pattern_winsor_limits(
-        daily_panel=daily,
-        p=0.01,
-    )#  1% 缩尾
-    daily = prepare_pattern_baseline_inputs(
-        daily_panel=daily,
-        winsor_limits=winsor_limits,
-    )
-    daily = filter_pattern_baseline_sample(
-        daily_panel=daily,
-        regression_sample_spec=REGRESSION_SAMPLE_SPEC,
-    )# 依次用[t,t+1]和[t,t+10]跑两轮筛样：要求因变量+28项控制/提示+固定效应与聚类列非缺失且有限，再递归删单例（规格5查公司×年季，规格6另查日期）
-    if daily.empty:
-        raise ValueError(f"{definition}筛样后没有观测。")
-    daily = daily.sort_values(["StkcdRecall", "Trddt"]).reset_index(drop=True)
-    daily = add_remaining_pattern_winsor_cols(
-        daily_panel=daily,
-        winsor_source_cols=winsor_source_cols,
-        winsor_limits=winsor_limits,
-    )
-    daily = add_future_pattern_cue_flags(daily)
-    daily = clean_pattern_final_columns(daily)
-    return daily
+def build_events(base: pd.DataFrame, event_path: Path, event_info: dict):
+    """在筛样前的有效公司日内构造分组和缩尾值。非事件日的连续指标原本均缺失。"""
+    events = read_event_table(event_path).rename(columns={"date": "Trddt"})
+    if (
+        len(events) != event_info["rows"]
+        or not events["cueDefinition"].eq(event_info["cue_definition"]).all()
+        or not events["cueColumn"].eq(CUE_COLUMN).all()
+    ):
+        raise ValueError("提示事件行数或口径与第二阶段摘要不符。")
+    top_n = event_info["industry_top_n"]
+    if top_n is not None and not events["industryTopN"].eq(top_n).all():
+        raise ValueError("事件表的行业名额与摘要不符。")
+    if not events[CUE_COLUMN].dropna().isin([0, 1]).all():
+        raise ValueError("主提示标记必须为0、1或缺失。")
+    # base_row 为筛样前底表行号，用于在不同收益和筛样规格下查找保留的正提示日。
+    keys = base[[*RECALL_DATE_KEYS, "td", "year"]].reset_index(names="base_row")
+    events = events.merge(keys, on=RECALL_DATE_KEYS, how="inner", validate="1:1")
+    events = add_interference_groups(events)
+    events = add_sue_cue_quantiles(events)
+    limits, columns = compute_pattern_winsor_limits(events)
+    for col in columns:
+        add_winsor_col(events, col, limits)
+    groups = [col for col in events if col.startswith("interferenceGroup")]
+    events = events.drop(columns=["Trddt", "year", *groups])
+    # 公司日左连接后，整数统计量在非事件日也可能缺失。统一各批次的列类型。
+    for col in events.select_dtypes(include="integer"):
+        if col not in ("td", "base_row", "industryTopN"):
+            events[col] = events[col].astype("float64")
+    # 统一文本类型，避免整批均无事件时列被推断为空类型。
+    for col in ("event_Trddt", "cueReportSourcesLag1S90p", "industryCuePolicy", "cueColumn"):
+        if col in events:
+            events[col] = events[col].astype("string")
+    return events, limits
 
 
 def merge_fund_ownership(
@@ -1927,7 +1278,7 @@ def merge_fund_ownership(
     if schedule["available_date"].duplicated().any():
         raise ValueError("不同持股报告期对应相同代理可用日。")
 
-    # 3. 提取最终面板的唯一交易日。
+    # 3. 提取筛样前底表的唯一交易日。
     trading_dates = (
         daily[["Trddt"]]
         .drop_duplicates()
@@ -2153,99 +1504,244 @@ def merge_fund_ownership(
 
     return daily
 
-def write_factor_panel(daily, factor_path, output_path, model, measure):
-    """逐块补入50窗收益，核对两窗锚点，并按筛样后的公司日顺序写出。"""
-    column_names = {
+
+def load_factor_windows(base: pd.DataFrame, paths: dict, model: str, measure: str) -> pd.DataFrame:
+    """按公司日逐块读取因子收益，保留两窗筛样表的精度并核验50窗锚点。"""
+    anchors = merge_factor_baseline_returns(
+        base[RECALL_DATE_KEYS], paths["adjusted_return_path"], model, measure,
+    )
+    columns = {
         f"{model}_{measure}_t{h}_w": f"chAdjreturn_t_tp{h}_Recall_w"
         for h in range(1, 51)
     }
-    anchor_columns = [f"{model}_{measure}_t{h}_w" for h in BASELINE_HORIZONS]
-    baseline_columns = [column_names[column] for column in anchor_columns]
-    non_return_columns = [column for column in daily if column not in baseline_columns]
-    daily_keys = pd.MultiIndex.from_frame(daily[RECALL_DATE_KEYS])
-    rows_written = 0  # 下一批应当匹配到筛样后面板的起始行位置。
-
-    print(f"读取50窗因子收益并写出最终面板：{factor_path}", flush=True)
+    baseline = [f"chAdjreturn_t_tp{h}_Recall_w" for h in BASELINE_HORIZONS]
+    daily_keys = pd.MultiIndex.from_frame(base[RECALL_DATE_KEYS])
+    values = np.empty((len(base), len(columns)), dtype="float32")
+    offset = 0
     with pd.read_csv(
-        factor_path,
+        paths["factor_full_return_path"],
         encoding="utf-8-sig",
-        usecols=[*RECALL_DATE_KEYS, *column_names],
-        dtype={"StkcdRecall": "string", **dict.fromkeys(column_names, "float32")},
+        usecols=[*RECALL_DATE_KEYS, *columns],
+        dtype={"StkcdRecall": "string", **dict.fromkeys(columns, "float32")},
         parse_dates=["Trddt"],
         chunksize=CHUNK_SIZE,
-    ) as chunks, output_path.open("w", encoding="utf-8-sig", newline="") as output:
+    ) as chunks:
         for chunk in chunks:
             positions = daily_keys.get_indexer(pd.MultiIndex.from_frame(chunk[RECALL_DATE_KEYS]))
             matched = positions >= 0
-            end = rows_written + int(matched.sum())
-            if end == rows_written:
-                continue
-            if not np.array_equal(positions[matched], np.arange(rows_written, end)):
-                raise ValueError("50窗因子收益表的回归公司日有缺失、重复或排序错误。")
-
-            baseline = daily.iloc[rows_written:end]
-            long_returns = chunk.loc[matched, list(column_names)].reset_index(drop=True)
-            if np.isinf(long_returns.to_numpy()).any():
-                raise ValueError("50窗因子收益表存在无穷值。")
-            # 两窗和50窗的累计计算及读入精度可有浮点舍入差异。
-            if not np.allclose(
-                long_returns[anchor_columns].to_numpy(), baseline[baseline_columns].to_numpy(),
-                rtol=1e-6, atol=1e-8,
-            ):
-                raise ValueError("两窗与50窗因子收益的第1窗或第10窗不一致。")
-            long_returns = long_returns.rename(columns=column_names)
-            long_returns[baseline_columns] = baseline[baseline_columns].to_numpy()
-            block = pd.concat([
-                baseline[non_return_columns].reset_index(drop=True), long_returns,
-            ], axis=1)
-            block.to_csv(
-                output, index=False, header=(rows_written == 0), date_format="%Y-%m-%d",
-            )
-            if end // 1_000_000 > rows_written // 1_000_000 or end == len(daily):
-                print(f"已写出 {end:,}/{len(daily):,} 个回归公司日。", flush=True)
-            rows_written = end
-
-    if rows_written != len(daily):
-        raise ValueError(f"50窗因子收益表仅匹配 {rows_written:,}/{len(daily):,} 个回归公司日。")
+            end = offset + int(matched.sum())
+            if not np.array_equal(positions[matched], np.arange(offset, end)):
+                raise ValueError("50窗因子收益表的公司日有缺失、重复或排序错误。")
+            values[offset:end] = chunk.loc[matched, list(columns)].to_numpy()
+            offset = end
+    if offset != len(base) or np.isinf(values).any():
+        raise ValueError("50窗因子收益覆盖不完整或存在无穷值。")
+    returns = pd.DataFrame(values, columns=list(columns.values()))
+    if not np.allclose(
+        returns[baseline].to_numpy(), anchors[baseline].to_numpy(),
+        rtol=1e-6, atol=1e-8, equal_nan=True,
+    ):
+        raise ValueError("两窗与50窗因子收益的第1窗或第10窗不一致。")
+    returns[baseline] = anchors[baseline]
+    return returns
 
 
-def write_final_panel(
-    root: Path,
-    daily: pd.DataFrame,
-    event_path: Path,
-    definition: str,
-    top_n: int | None,
-    paths: dict,
-    event_info: dict,
-    event_summary_path: Path,
-) -> dict:
-    """按提示口径和被解释变量口径保存最终面板及摘要。"""
-    daily = daily.copy()
-    daily["cueDefinition"] = definition
-    if FACTOR_MODEL is None:
-        daily["industryTopN"] = int(top_n) if top_n is not None else pd.NA
-
-    if definition == "industry_top":
-        label = f"行业前{top_n}名_提示公司未清洗"
+def build_returns(base: pd.DataFrame, paths: dict, return_definition: str):
+    """每个收益口径只计算一次缩尾值及规格5、6的顺序筛样标记。"""
+    limits = {}
+    _, _, model, measure = RETURN_SETTINGS[return_definition]
+    if model is None:
+        returns = merge_adjusted_returns(base[RECALL_DATE_KEYS], paths["adjusted_return_path"])
+        if not returns[RECALL_DATE_KEYS].equals(base[RECALL_DATE_KEYS]):
+            raise ValueError("调整收益合并后公司日顺序发生变化。")
+        returns.drop(columns=RECALL_DATE_KEYS, inplace=True)
+        limits, columns = compute_pattern_winsor_limits(returns)
+        # 保留事件前3日、当日及50个前向窗口的缩尾收益，逐列释放原值。
+        for col in columns:
+            lower, upper = limits[col]
+            returns[f"{col}_w"] = returns.pop(col).clip(lower=lower, upper=upper)
     else:
-        label = definition
+        returns = load_factor_windows(base, paths, model, measure)
 
-    folder = (
-        stage_root(root)
-        / FINAL_ROOT_NAME
-        / label
-        / RETURN_LABEL
+    # 主提示只有0、1两种有限值，事件缺失补0。筛样只检查有限性，无须按提示口径重复筛选。
+    sample = base[[*RECALL_DATE_KEYS, "yearQuarter", *BASELINE_RHS]].copy()
+    for h in BASELINE_HORIZONS:
+        col = f"chAdjreturn_t_tp{h}_Recall_w"
+        sample[col] = returns[col]
+    for spec in (5, 6):
+        retained = filter_pattern_baseline_sample(sample, regression_sample_spec=spec)
+        # keep_spec5 和 keep_spec6 分别标记通过对应两轮筛样的公司日。
+        returns[f"keep_spec{spec}"] = sample.index.isin(retained.index)
+        del retained
+
+    for col in DAY_KEYS:
+        returns[col] = base[col]
+    return returns, limits
+
+
+def source_versions(sources: dict, rules: tuple, **settings) -> dict:
+    """按表记录实际计算函数及相关参数。注释、运行清单和保留清单不参与版本判断。"""
+    digest = hashlib.sha256()
+    for function in rules:
+        # 语法树保留计算逻辑，忽略注释、缩进格式和行号。
+        tree = ast.parse(inspect.getsource(function))
+        digest.update(ast.dump(tree).encode("utf-8"))
+    return {
+        "years": [START_YEAR, END_YEAR],
+        "builder": digest.hexdigest(),
+        "settings": settings,
+        "day_keys": DAY_KEYS,
+        "date_keys": RECALL_DATE_KEYS,
+        "sources": {name: file_stamp(path) for name, path in sources.items()},
+    }
+
+
+def cached_block(path: Path, inputs: dict):
+    summary_path = path.with_suffix(".json")
+    if not path.exists() and not summary_path.exists():
+        return None
+    if not path.is_file() or not summary_path.is_file():
+        raise FileExistsError(f"共享表或摘要不完整，请核对：{path}")
+    block = json.loads(summary_path.read_text(encoding="utf-8"))
+    if block["inputs"] != inputs or block["file"] != file_stamp(path):
+        raise ValueError(f"共享表或上游版本已变化，请核对后重新构造：{path}")
+    print(f"复用共享表：{path}", flush=True)
+    return block
+
+
+def publish_panel(root: Path, path: Path, frames, summary: dict, stamp_name: str, *, prior=None):
+    """同盘临时写入，核对后发布。仅在补存独立面板时更新已核验的组合摘要。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path = path.with_suffix(".json")
+    work_dir = root / "work"
+    work_dir.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=work_dir) as temp:
+        staged_summary = Path(temp) / summary_path.name
+        if frames is None:
+            save_summary(staged_summary, summary)
+            summary_path.hardlink_to(staged_summary)
+            return
+
+        staged = Path(temp) / path.name
+        writer = None
+        try:
+            for frame in frames:
+                table = pa.Table.from_pandas(frame, preserve_index=False)
+                if writer is None:
+                    if stamp_name == "panel_file":
+                        # 标签收益额外保留事件前3天及当天缩尾收益，因子收益只有前向50窗。
+                        expected = 221 if "factor_model" in summary else 225
+                        if table.num_columns != expected:
+                            raise ValueError(f"独立面板应有{expected}列，实际为{table.num_columns}列。")
+                    writer = pq.ParquetWriter(staged, table.schema, compression="zstd")
+                writer.write_table(table, row_group_size=CHUNK_SIZE)
+        finally:
+            if writer is not None:
+                writer.close()
+        if writer is None or pq.read_metadata(staged).num_rows != summary["rows"]:
+            raise ValueError(f"写入行数与摘要不一致：{path}")
+        summary[stamp_name] = {**file_stamp(staged), "path": str(path.resolve())}
+        save_summary(staged_summary, summary)
+        path.hardlink_to(staged)
+        try:
+            if prior is None:
+                summary_path.hardlink_to(staged_summary)
+            else:
+                if file_stamp(summary_path) != prior:
+                    raise FileExistsError(f"补存期间组合摘要已变化：{summary_path}")
+                staged_summary.replace(summary_path)
+        except BaseException:
+            path.unlink()
+            raise
+
+
+def save_block(root, path, data, inputs, base_key_hash, **details):
+    for stamp in inputs["sources"].values():
+        if file_stamp(Path(stamp["path"])) != stamp:
+            raise ValueError(f"构造共享表期间输入发生变化：{stamp['path']}")
+    block = {
+        "inputs": inputs,
+        "base_key_hash": base_key_hash,
+        "rows": len(data),
+        "columns": list(data.columns),
+        **details,
+    }
+    publish_panel(root, path, [data], block, "file")
+    # 摘要统一采用落盘后的类型，确保首次运行和复用时缩尾界限均为列表。
+    return json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+
+
+def prepare_base(root: Path, paths: dict):
+    """全批次只构造或读取一次公共公司日底表。"""
+    base_path = stage_root(root) / "1_公共公司日底表" / "公司日控制与持股.parquet"
+    rules = (
+        build_base, load_pattern_daily_panel, normalize_stock_code, key_bytes,
+        add_own_earnings_announcement_flag, merge_own_event_controls, merge_news_controls,
+        add_recalled_firm_size_group, by_year_xtile_2, xtile_by_group, merge_fund_ownership,
     )
-    folder.mkdir(parents=True, exist_ok=True)
+    base_inputs = source_versions(paths, rules, fund_code_map=FUND_CODE_MAP)
+    base_info = cached_block(base_path, base_inputs)
+    if base_info is None:
+        base = build_base(paths)
+        fingerprint = hashlib.sha256(key_bytes(base)).hexdigest()
+        base_info = save_block(root, base_path, base, base_inputs, fingerprint)
+    else:
+        base = pd.read_parquet(base_path, engine="pyarrow")
+        fingerprint = hashlib.sha256(key_bytes(base)).hexdigest()
+        if fingerprint != base_info["base_key_hash"]:
+            raise ValueError("公司日底表的键或顺序已变化。")
 
-    output_path = folder / (
-        f"最终回归面板_筛样规格{REGRESSION_SAMPLE_SPEC}.csv"
+    return base, base_info
+
+
+def prepare_returns(root, base, base_info, return_definition, paths):
+    """每种收益一次生成两种筛样标记，供所有提示口径共用。"""
+    label, _, model, measure = RETURN_SETTINGS[return_definition]
+    return_path = stage_root(root) / "2_缩尾收益与样本掩码" / f"{label}_50窗缩尾.parquet"
+    sources = {**paths, "base": Path(base_info["file"]["path"])}
+    rules = (build_returns, filter_pattern_baseline_sample, baseline_regression_sample_mask)
+    if model is None:
+        rules += (
+            merge_adjusted_returns, normalize_stock_code,
+            compute_pattern_winsor_limits, winsorize_limits,
+        )
+    else:
+        rules += (load_factor_windows, merge_factor_baseline_returns)
+    return_inputs = source_versions(
+        sources, rules, return_definition=return_definition, model=model, measure=measure,
+        horizons=list(BASELINE_HORIZONS), controls=BASELINE_RHS,
     )
-    summary_path = output_path.with_suffix(".json")
+    return_info = cached_block(return_path, return_inputs)
+    if return_info is None:
+        returns, limits = build_returns(base, paths, return_definition)
+        return_info = save_block(
+            root, return_path, returns, return_inputs, base_info["base_key_hash"],
+            return_definition=return_definition, winsor_limits=limits,
+        )
+    return return_info
 
+
+def write_final_panel(root, paths, event_path, event_info, blocks, sample_spec):
+    """为每个组合登记摘要，按保留清单决定是否另存独立面板。"""
+    definition = event_info["cue_definition"]
+    top_n = event_info["industry_top_n"]
+    return_definition = blocks["returns"]["return_definition"]
+    label, filename, model, measure = RETURN_SETTINGS[return_definition]
+    save_full = (
+        return_definition in KEEP_RETURN_DEFINITIONS
+        and sample_spec in KEEP_SAMPLE_SPECS
+        and (definition in KEEP_CUE_DEFINITIONS or top_n in KEEP_INDUSTRY_TOP_NS)
+    )
+    event_summary_path = event_path.with_name("提示事件审计摘要.json")
+    folder = stage_root(root) / FINAL_ROOT_NAME / event_path.parent.name / label
+    summary_path = folder / f"最终回归面板_筛样规格{sample_spec}.json"
+    output_path = summary_path.with_suffix(".parquet") if save_full else summary_path
+
+    # 拼接规则影响最终面板，底表、收益表和事件表各自核对生成逻辑。
+    reader_code = (COMMON_DIR / "读取回归面板.py").read_text(encoding="utf-8")
     summary = {
         "stage": 3,
-        "include_fund_ownership": INCLUDE_FUND_OWNERSHIP,
+        "include_fund_ownership": True,
         "cue_definition": definition,
         "cue_label": event_info["cue_label"],
         "marketcap_quantile": event_info["marketcap_quantile"],
@@ -2254,137 +1750,120 @@ def write_final_panel(
         "start_year": START_YEAR,
         "end_year": END_YEAR,
         "cue_column": CUE_COLUMN,
-        "return_definition": RETURN_DEFINITION,
-        "return_label": RETURN_LABEL,
+        "return_definition": return_definition,
+        "return_label": label,
         "return_source_path": str(paths["adjusted_return_path"]),
-        "regression_sample_spec": REGRESSION_SAMPLE_SPEC,
+        "regression_sample_spec": sample_spec,
+        "reader": hashlib.sha256(ast.dump(ast.parse(reader_code)).encode("utf-8")).hexdigest(),
         "grain": "StkcdRecall × Trddt",
-        "rows": int(len(daily)),
-        "firms": int(daily["StkcdRecall"].nunique()),
-        "key_duplicate_count": int(
-            daily.duplicated(["StkcdRecall", "Trddt"]).sum()
-        ),
+        "blocks": blocks,
         "event_path": str(event_path),
         "event_summary_path": str(event_summary_path),
         "output_path": str(output_path),
     }
 
-    # 含公募持股模式禁止覆盖已有正式面板或摘要。
-    if INCLUDE_FUND_OWNERSHIP and (
-        output_path.exists() or summary_path.exists()
-    ):
-        raise FileExistsError(
-            f"含公募持股的正式面板或摘要已存在，请先核对目录：{folder}"
-        )
-    
-    # 公募基金持股匹配审计。
-    if INCLUDE_FUND_OWNERSHIP:
-
-        # 按持股匹配状态统计公司日数、公司数和正提示公司日数。
-        audit_metrics = {
-            "公司日数": ("StkcdRecall", "size"),
-            "公司数": ("StkcdRecall", "nunique"),
-            "正提示公司日数": (CUE_COLUMN, "sum"),
-        }
-
-        status_summary = (
-            daily.groupby("ior_status", observed=True)
-            .agg(**audit_metrics)
-            .reset_index()
-        )
-
-        # 按交易年份及持股匹配状态统计，检查各年度的数据覆盖情况。
-        annual_summary = (
-            daily.groupby(
-                [daily["Trddt"].dt.year.rename("交易年份"), "ior_status"],
-                observed=True,
-            )
-            .agg(**audit_metrics)
-            .reset_index()
-        )
-
-        # 检查各类持股匹配状态是否完整覆盖最终面板。
-        if status_summary["公司日数"].sum() != len(daily):
-            raise ValueError("持股匹配状态统计与最终面板行数不一致。")
-
-        if annual_summary["公司日数"].sum() != len(daily):
-            raise ValueError("持股年度匹配统计与最终面板行数不一致。")
-
-        # 将持股数据来源、构造口径及匹配结果写入审计摘要。
-        summary["fund_ownership"] = {
-            "持股数据来源": str(paths["fund_holdings_path"]),
-            "公司信息来源": str(paths["company_info_path"]),
-            "持股指标": "公募基金持股占流通股比例",
-            "持股单位": "百分数，5.2表示5.2%",
-            "时间匹配规则": "逐交易日匹配代理可用日不晚于当天的最新报告期",
-            "历史代码映射": FUND_CODE_MAP,
-            "缺行处理规则": "报告期已覆盖、证券身份明确且已上市的股票，当期无持仓记录时赋零",
-            "最终保留变量": [
-                "ior_reg",
-                "ior_status",
-                "ior_report_date",
-            ],
-            "持股有效公司日数": int(daily["ior_reg"].notna().sum()),
-            "持股缺失公司日数": int(daily["ior_reg"].isna().sum()),
-            "持股匹配状态统计": status_summary.to_dict("records"),
-            "分年度持股匹配统计": annual_summary.to_dict("records"),
-        }
-
-
-    if FACTOR_MODEL is None:
-        daily.to_csv(output_path, index=False, encoding="utf-8-sig", date_format="%Y-%m-%d")
-        save_summary(summary_path, summary)
-    else:
+    if model is not None:
         full_path = paths["factor_full_return_path"]
         summary.update({
-            "factor_model": FACTOR_MODEL,
-            "factor_source": "国泰安" if RETURN_FILE == "国泰安官方" else "基础样本自算",
+            "factor_model": model,
+            "factor_source": "国泰安" if filename == "国泰安官方" else "基础样本自算",
             "factor_return_measure": (
                 "缩尾累计异常收益率"
-                if FACTOR_RETURN_MEASURE == "car"
+                if measure == "car"
                 else "缩尾买入持有异常收益率"
             ),
             "factor_full_return_path": str(full_path),
         })
-        if output_path.exists() or summary_path.exists():
-            raise FileExistsError(f"因子回归面板或摘要已经存在：{folder}")
-        work_dir = root / "work"
-        work_dir.mkdir(exist_ok=True)
-        # 50窗读完并通过核验后提交文件，避免留下只写了一部分的正式面板。
-        with TemporaryDirectory(dir=work_dir) as temp_dir:
-            staged_panel = Path(temp_dir) / output_path.name
-            staged_summary = Path(temp_dir) / summary_path.name
-            write_factor_panel(
-                daily, full_path, staged_panel, FACTOR_MODEL, FACTOR_RETURN_MEASURE,
-            )
-            save_summary(staged_summary, summary)
-            output_path.hardlink_to(staged_panel)
-            try:
-                summary_path.hardlink_to(staged_summary)
-            except BaseException:
-                output_path.unlink()
-                raise
-        print(f"因子回归面板已保存：{output_path}", flush=True)
 
-    return {
-        "cue_definition": definition,
-        "cue_label": event_info["cue_label"],
-        "industry_top_n": top_n,
-        "return_definition": RETURN_DEFINITION,
-        "return_label": RETURN_LABEL,
-        "output_path": output_path,
-        "summary_path": summary_path,
-        "rows": int(len(daily)),
+    if summary_path.exists():
+        prior = file_stamp(summary_path)
+        existing = read_panel_info(summary_path)
+        for key in ("cue_label", "return_definition", "regression_sample_spec", "blocks", "reader"):
+            if existing.get(key) != summary[key]:
+                raise FileExistsError(f"现有面板与本次输入不一致：{summary_path}")
+        if save_full and "panel_file" not in existing:
+            # 原来只有组合摘要，本次选入保留清单。沿用原有审计结果，成功写表后更新摘要。
+            existing["output_path"] = str(output_path)
+            publish_panel(
+                root, output_path, iter_panel_batches(existing), existing, "panel_file", prior=prior,
+            )
+        elif save_full:
+            read_panel_info(output_path)
+        return {"output_path": output_path, "summary_path": summary_path, "rows": existing["rows"]}
+
+    # 仅用窄表生成持股审计，避免持有整个225列面板。
+    audit_cols = [*RECALL_DATE_KEYS, "ior_status", "ior_reg", CUE_COLUMN]
+    daily = pd.concat(iter_panel_batches(summary, audit_cols), ignore_index=True)
+    if daily.empty or daily.duplicated(RECALL_DATE_KEYS).any():
+        raise ValueError("筛样结果为空或公司日重复。")
+    summary.update({
+        "rows": len(daily),
+        "firms": int(daily["StkcdRecall"].nunique()),
+        "key_duplicate_count": 0,
+        "positive_cue_rows": int(daily[CUE_COLUMN].sum()),
+    })
+
+    # 按持股匹配状态统计公司日数、公司数和正提示公司日数。
+    audit_metrics = {
+        "公司日数": ("StkcdRecall", "size"),
+        "公司数": ("StkcdRecall", "nunique"),
+        "正提示公司日数": (CUE_COLUMN, "sum"),
     }
 
-def finish_one_definition(
-    root: Path,
-    paths: dict,
-    event_path: Path,
-    definition: str,
-    top_n: int | None,
-) -> dict:
-    # 先核对第二阶段摘要，再读取事件表和日度大表。
+    status_summary = (
+        daily.groupby("ior_status", observed=True)
+        .agg(**audit_metrics)
+        .reset_index()
+    )
+
+    # 按交易年份及持股匹配状态统计，检查各年度的数据覆盖情况。
+    annual_summary = (
+        daily.groupby(
+            [daily["Trddt"].dt.year.rename("交易年份"), "ior_status"],
+            observed=True,
+        )
+        .agg(**audit_metrics)
+        .reset_index()
+    )
+
+    # 检查各类持股匹配状态是否完整覆盖最终面板。
+    if status_summary["公司日数"].sum() != len(daily):
+        raise ValueError("持股匹配状态统计与最终面板行数不一致。")
+
+    if annual_summary["公司日数"].sum() != len(daily):
+        raise ValueError("持股年度匹配统计与最终面板行数不一致。")
+
+    # 将持股数据来源、构造口径及匹配结果写入审计摘要。
+    summary["fund_ownership"] = {
+        "持股数据来源": str(paths["fund_holdings_path"]),
+        "公司信息来源": str(paths["company_info_path"]),
+        "持股指标": "公募基金持股占流通股比例",
+        "持股单位": "百分数，5.2表示5.2%",
+        "时间匹配规则": "逐交易日匹配代理可用日不晚于当天的最新报告期",
+        "历史代码映射": FUND_CODE_MAP,
+        "缺行处理规则": "报告期已覆盖、证券身份明确且已上市的股票，当期无持仓记录时赋零",
+        "最终保留变量": [
+            "ior_reg",
+            "ior_status",
+            "ior_report_date",
+        ],
+        "持股有效公司日数": int(daily["ior_reg"].notna().sum()),
+        "持股缺失公司日数": int(daily["ior_reg"].isna().sum()),
+        "持股匹配状态统计": status_summary.to_dict("records"),
+        "分年度持股匹配统计": annual_summary.to_dict("records"),
+    }
+
+    del daily
+    frames = iter_panel_batches(summary) if save_full else None
+    publish_panel(root, output_path, frames, summary, "panel_file")
+    print(f"完成：{output_path}", flush=True)
+    return {"output_path": output_path, "summary_path": summary_path, "rows": summary["rows"]}
+
+
+def read_event_info(event_path: Path, definition: str, top_n: int | None) -> dict:
+    """在读取大表之前，逐个检查本批次第二阶段文件与口径。"""
+    if not event_path.is_file():
+        raise FileNotFoundError(f"缺少第二阶段提示事件表：{event_path}")
     event_summary_path = event_path.with_name("提示事件审计摘要.json")
 
     if not event_summary_path.is_file():
@@ -2396,7 +1875,10 @@ def finish_one_definition(
         event_summary_path.read_text(encoding="utf-8")
     )
 
-    required_fields = {"cue_label", "marketcap_quantile"}
+    required_fields = {
+        "cue_label", "cue_definition", "marketcap_quantile", "industry_top_n",
+        "event_path", "rows",
+    }
     missing_fields = required_fields - event_info.keys()
 
     if missing_fields:
@@ -2414,127 +1896,176 @@ def finish_one_definition(
     if definition == "industry_top" and event_info.get("industry_cue_cleaned") is not False:
         raise ValueError("行业排名口径需要提示公司未清洗的事件摘要。")
 
-    if (
-        definition == "industry_top"
-        and top_n in SINGLE_RUN_TOP_NS
-        and event_info["cue_label"] != event_path.parent.name
-    ):
-        raise ValueError(f"事件摘要的口径名称应为「{event_path.parent.name}」。")
+    if definition == "industry_top":
+        # 兼容早期摘要中的简写，统一使用当前未清洗版本的目录名。
+        if event_info["cue_label"] not in (event_path.parent.name, f"行业前{top_n}名"):
+            raise ValueError(f"事件摘要的口径名称应为「{event_path.parent.name}」。")
+        event_info["cue_label"] = event_path.parent.name
 
     if Path(event_info["event_path"]).resolve() != event_path.resolve():
         raise ValueError("事件摘要对应的事件文件与当前选择不一致。")
+    return event_info
 
-    events = read_event_table(event_path)
-    daily = load_recalled_daily_panel(root, paths)
 
-    daily = add_final_panel_features(
-        daily=daily,
-        events=events,
-        event_path=event_path,
-        paths=paths,
-        definition=definition,
+def prepare_events(root, base, base_info, event_path, event_info):
+    """同一提示口径的事件和衍生变量只构造一次，跨收益和筛样规格复用。"""
+    definition = event_info["cue_definition"]
+    top_n = event_info["industry_top_n"]
+    event_block = stage_root(root) / "3_提示事件与衍生表" / f"{event_path.parent.name}.parquet"
+    sources = {
+        "base": Path(base_info["file"]["path"]),
+        "events": event_path,
+        "summary": event_path.with_name("提示事件审计摘要.json"),
+    }
+    rules = (
+        build_events, read_event_table, normalize_stock_code, add_interference_groups,
+        by_year_xtile_2, xtile_by_group, add_sue_cue_quantiles, xtile_nq,
+        compute_pattern_winsor_limits, winsorize_limits, add_winsor_col,
     )
-
-    # 基准样本筛选完成后，按需合入被提示公司的公募基金持股比例。
-    if INCLUDE_FUND_OWNERSHIP:
-        daily = merge_fund_ownership(
-            daily=daily,
-            paths=paths,
+    inputs = source_versions(sources, rules, cue_column=CUE_COLUMN, definition=definition, top_n=top_n)
+    block = cached_block(event_block, inputs)
+    if block is None:
+        events, limits = build_events(base, event_path, event_info)
+        block = save_block(
+            root, event_block, events, inputs, base_info["base_key_hash"],
+            cue_definition=definition, cue_label=event_info["cue_label"],
+            industry_top_n=top_n, cue_column=CUE_COLUMN, winsor_limits=limits,
         )
-    return write_final_panel(
-        root=root,
-        daily=daily,
-        event_path=event_path,
-        definition=definition,
-        top_n=top_n,
-        paths=paths,
-        event_info=event_info,
-        event_summary_path=event_summary_path,
+    return block
+
+
+def save_batch_index(root, return_definition, spec, results):
+    """每个收益和筛样规格单独登记本次批量运行的提示口径。"""
+    label = RETURN_SETTINGS[return_definition][0]
+    folder = stage_root(root) / FINAL_ROOT_NAME / label
+    index_path = folder / f"本次运行结果_筛样规格{spec}.json"
+    folder.mkdir(parents=True, exist_ok=True)
+    (root / "work").mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=root / "work") as temp:
+        staged_index = Path(temp) / index_path.name
+        save_summary(staged_index, {
+            "stage": 3,
+            "return_definition": return_definition,
+            "return_label": label,
+            "regression_sample_spec": spec,
+            "results": results,
+        })
+        staged_index.replace(index_path)
+    return index_path
+
+
+def main(
+    industry_top_n=None, *, cue_definitions=None, return_definitions=None, sample_specs=None,
+) -> dict:
+    # 命令行指定任一类提示时，只处理明确选中的口径。
+    if cue_definitions is None and industry_top_n is None:
+        cue_definitions, industry_top_n = CUE_DEFINITIONS, INDUSTRY_TOP_NS
+    if isinstance(industry_top_n, int):
+        industry_top_n = (industry_top_n,)
+    cues = cue_definitions or ()
+    ranks = industry_top_n or ()
+    if not isinstance(cues, (tuple, list)) or not isinstance(ranks, (tuple, list)):
+        raise ValueError('请用列表或元组填写提示口径，单项例如 ("hs300",) 或 (4,)。')
+    if not cues and not ranks:
+        raise ValueError("请至少选择一个提示口径或行业名额。")
+    if any(cue not in ("size90", "size95", "hs300") for cue in cues):
+        raise ValueError("非行业提示口径可选 size90、size95、hs300。")
+    if any(type(n) is not int or n < 1 for n in ranks):
+        raise ValueError("行业名额必须为正整数。")
+    definitions = [(cue, None) for cue in dict.fromkeys(cues)]
+    definitions.extend(("industry_top", n) for n in dict.fromkeys(ranks))
+
+    if return_definitions is None:
+        return_definitions = RETURN_DEFINITIONS
+    if sample_specs is None:
+        sample_specs = SAMPLE_SPECS
+    selections = (
+        return_definitions, sample_specs, KEEP_CUE_DEFINITIONS,
+        KEEP_INDUSTRY_TOP_NS, KEEP_RETURN_DEFINITIONS, KEEP_SAMPLE_SPECS,
     )
+    if any(not isinstance(items, (tuple, list)) for items in selections):
+        raise ValueError('请用列表或元组填写运行和保留清单，单项例如 ("official_labels",) 或 (5,)。')
+    if not return_definitions or not sample_specs:
+        raise ValueError("请至少选择一种收益口径和一种筛样规格。")
+    if any(name not in RETURN_SETTINGS for name in (*return_definitions, *KEEP_RETURN_DEFINITIONS)):
+        raise ValueError(f"收益口径须选自：{tuple(RETURN_SETTINGS)}。")
+    for spec in (*sample_specs, *KEEP_SAMPLE_SPECS):
+        if type(spec) is not int or spec not in (5, 6):
+            raise ValueError("筛样规格只能选5或6。")
+    if any(cue not in ("size90", "size95", "hs300") for cue in KEEP_CUE_DEFINITIONS):
+        raise ValueError("请检查独立面板的非行业提示口径。")
+    if any(type(n) is not int or n < 1 for n in KEEP_INDUSTRY_TOP_NS):
+        raise ValueError("独立面板的行业名额必须为正整数。")
 
-
-def main(industry_top_n: int | None = None) -> dict:
-    allowed_top_ns = (
-        (FACTOR_INDUSTRY_TOP_N,) if FACTOR_MODEL is not None else SINGLE_RUN_TOP_NS
-    )
-    if industry_top_n is not None and industry_top_n not in allowed_top_ns:
-        raise ValueError(f"当前收益口径的单次运行行业名额须为 {allowed_top_ns} 之一。")
-
+    # 先核对全部任务所需的文件，避免缺一份输入时已开始构造其他组合。
     root = find_root()
     paths = build_stage_paths(root)
     event_root = stage_root(root) / EVENT_ROOT_NAME
+    event_inputs = {}
+    for definition, top_n in definitions:
+        folder = f"行业前{top_n}名_提示公司未清洗" if top_n is not None else definition
+        event_path = event_root / folder / "提示事件.csv"
+        event_inputs[event_path] = read_event_info(event_path, definition, top_n)
 
-    # 检查本次选择的基础调整收益文件。
-    if not paths["adjusted_return_path"].is_file():
-        raise FileNotFoundError(
-            f"缺少所选基础调整收益：{paths['adjusted_return_path']}"
-        )
-    if FACTOR_MODEL is not None and not paths["factor_full_return_path"].is_file():
-        raise FileNotFoundError(f"缺少所选50窗因子收益：{paths['factor_full_return_path']}")
+    return_inputs = {}
+    for name in dict.fromkeys(return_definitions):
+        return_inputs[name] = build_return_paths(root, name)
+        for path in return_inputs[name].values():
+            if not path.is_file():
+                raise FileNotFoundError(f"缺少{name}的上游收益：{path}")
 
-    if industry_top_n is not None:
-        event_path = event_root / f"行业前{industry_top_n}名_提示公司未清洗" / "提示事件.csv"
-        definitions = [("industry_top", industry_top_n, event_path)]
-    elif FACTOR_MODEL is not None:
-        definitions = [("size90", None, event_root / "size90/提示事件.csv")]
-    else:
-        definitions = [
-            ("size90", None, event_root / "size90/提示事件.csv"),
-            ("size95", None, event_root / "size95/提示事件.csv"),
-            ("hs300", None, event_root / "hs300/提示事件.csv"),
-            # ("industry_top", 2, event_root / "行业前2名_提示公司未清洗/提示事件.csv"),
-            # ("industry_top", 4, event_root / "行业前4名_提示公司未清洗/提示事件.csv"),
-            # ("industry_top", 5, event_root / "行业前5名_提示公司未清洗/提示事件.csv"),
-            # ("industry_top", 10, event_root / "行业前10名_提示公司未清洗/提示事件.csv"),
-        ]
+    # 共享数据按各自口径构造一次。后续组合阶段只传递文件信息，逐批读取数据。
+    base, base_info = prepare_base(root, paths)
+    return_blocks = {}
+    for name, sources in return_inputs.items():
+        return_blocks[name] = prepare_returns(root, base, base_info, name, sources)
+    base_keys = base[[*DAY_KEYS, "Trddt", "year"]]
+    del base
+    event_blocks = {}
+    for event_path, event_info in event_inputs.items():
+        event_blocks[event_path] = prepare_events(root, base_keys, base_info, event_path, event_info)
+    del base_keys
 
-    # 开始计算前，检查各口径的事件表和摘要是否齐全。
-    for definition, top_n, event_path in definitions:
-        if not event_path.is_file():
-            raise FileNotFoundError(
-                f"缺少第二阶段提示事件表：{event_path}"
-            )
-
-        event_summary_path = event_path.with_name(
-            "提示事件审计摘要.json"
-        )
-        if not event_summary_path.is_file():
-            raise FileNotFoundError(
-                f"缺少第二阶段口径摘要：{event_summary_path}"
-            )
-
-    results = [
-        finish_one_definition(
-            root, paths, event_path, definition, top_n
-        )
-        for definition, top_n, event_path in definitions
-    ]
-
-    # 单口径用面板自带的摘要登记，批量运行索引按被解释变量口径分别保存。
-    if industry_top_n is not None or FACTOR_MODEL is not None:
-        return {"results": results, "index_path": None}
-
-    index_path = (
-        stage_root(root)
-        / FINAL_ROOT_NAME
-        / RETURN_LABEL
-        / "本次运行结果.json"
-    )
-    save_summary(
-        index_path,
-        {
-            "stage": 3,
-            "return_definition": RETURN_DEFINITION,
-            "return_label": RETURN_LABEL,
-            "results": results,
-        },
-    )
+    results = []
+    index_paths = []
+    for name, return_block in return_blocks.items():
+        panel_paths = {**paths, **return_inputs[name]}
+        for spec in dict.fromkeys(sample_specs):
+            batch = []
+            for event_path, event_info in event_inputs.items():
+                blocks = {
+                    "base": base_info,
+                    "returns": return_block,
+                    "events": event_blocks[event_path],
+                }
+                result = write_final_panel(
+                    root, panel_paths, event_path, event_info, blocks, spec,
+                )
+                batch.append({
+                    "cue_definition": event_info["cue_definition"],
+                    "cue_label": event_info["cue_label"],
+                    "industry_top_n": event_info["industry_top_n"],
+                    "return_definition": name,
+                    "return_label": RETURN_SETTINGS[name][0],
+                    "regression_sample_spec": spec,
+                    **result,
+                })
+            results.extend(batch)
+            if len(batch) > 1:
+                index_paths.append(save_batch_index(root, name, spec, batch))
 
     return {
         "results": results,
-        "index_path": index_path,
+        "index_path": index_paths[0] if len(index_paths) == 1 else None,
+        "index_paths": index_paths,
     }
 
 
 if __name__ == "__main__":
-    main(industry_top_n=cli_args.industry_top_n)
+    args = parse_args()
+    main(
+        industry_top_n=args.industry_top_n,
+        cue_definitions=args.cue_definition,
+        return_definitions=args.return_definition,
+        sample_specs=args.sample_spec,
+    )

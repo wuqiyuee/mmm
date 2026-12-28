@@ -11,6 +11,7 @@ import argparse
 import gc
 import hashlib
 import json
+import sys
 from importlib.metadata import version
 from pathlib import Path
 
@@ -35,6 +36,12 @@ def find_project_root() -> Path:
 
 ROOT = find_project_root()
 
+MODULE_DIR = ROOT / "code" / "07_实证分析" / "90_公共模块"
+if str(MODULE_DIR) not in sys.path:
+    sys.path.insert(0, str(MODULE_DIR))
+
+from 读取回归面板 import panel_signature, read_panel, read_panel_info
+
 # 1. 选择本次需要分析的最终面板。
 # 比较两种固定效应时，两份图2脚本选择同一份最终面板。
 INPUT_PANEL_PATH = ROOT / (
@@ -51,7 +58,7 @@ if __name__ == "__main__":
         "--panel",
         type=Path,
         default=INPUT_PANEL_PATH,
-        help="最终面板文件路径；未指定时使用顶部默认路径。",
+        help="传入独立面板（.parquet）、三表组合摘要（.json）或旧面板（.csv）。",
     )
     parser.add_argument(
         "--plot-only",
@@ -63,33 +70,8 @@ if __name__ == "__main__":
     INPUT_PANEL_PATH = CLI_ARGS.panel
 
 # 2. 读取与面板同名的口径摘要。
-SUMMARY_PATH = INPUT_PANEL_PATH.with_suffix(".json")
+panel_info = read_panel_info(INPUT_PANEL_PATH)
 
-with SUMMARY_PATH.open(encoding="utf-8") as file:
-    panel_info = json.load(file)
-
-required_fields = {
-    "cue_definition",
-    "cue_label",
-    "industry_top_n",
-    "cue_column",
-    "return_definition",
-    "return_label",
-    "regression_sample_spec",
-    "output_path",
-}
-missing_fields = required_fields - panel_info.keys()
-
-if missing_fields:
-    raise ValueError(
-        f"面板摘要缺少字段：{sorted(missing_fields)}。"
-        "请先用修改后的第三阶段生成对应面板及同名摘要。"
-    )
-
-if Path(panel_info["output_path"]).resolve() != INPUT_PANEL_PATH.resolve():
-    raise ValueError("口径摘要对应的面板与本次选择不一致。")
-
-# 3. 从摘要取得提示口径、被解释变量口径和合并筛样规格。
 CUE_DEFINITION = panel_info["cue_definition"]
 CUE_LABEL = panel_info["cue_label"]
 INDUSTRY_TOP_N = panel_info["industry_top_n"]
@@ -99,13 +81,6 @@ RETURN_DEFINITION = panel_info["return_definition"]
 RETURN_LABEL = panel_info["return_label"]
 
 INPUT_SAMPLE_SPEC = int(panel_info["regression_sample_spec"])
-
-if INPUT_SAMPLE_SPEC not in (5, 6):
-    raise ValueError("无法识别摘要中的合并筛样规格。")
-
-expected_name = f"最终回归面板_筛样规格{INPUT_SAMPLE_SPEC}.csv"
-if INPUT_PANEL_PATH.name != expected_name:
-    raise ValueError("面板文件名与摘要中的筛样规格不一致。")
 
 # 21项自身财报公告控制变量。
 OWN_EA_COLUMNS = (
@@ -170,26 +145,15 @@ RESULT_FIELDS = [
 
 
 
-def load_progress(path, source_paths, curve_name):
+def load_progress(path, curve_name):
     """核对计算版本，并恢复已经保存的窗口。"""
-    input_info = []
-
-    for source in source_paths:
-        source = Path(source)
-        file_stat = source.stat()
-        input_info.append({
-            "path": str(source.resolve()),
-            "size": file_stat.st_size,
-            "mtime_ns": file_stat.st_mtime_ns,
-        })
-
     # 根据脚本内容、输入文件元信息和依赖版本生成校验标记
     config = {
         "curve": curve_name,
         "script_hash": hashlib.sha256(
             Path(__file__).read_bytes()
         ).hexdigest(),
-        "inputs": input_info,
+        "inputs": panel_signature(INPUT_PANEL_PATH, panel_info),
         "versions": {
             name: version(name)
             for name in [
@@ -423,12 +387,7 @@ def read_figure2_panel(horizons: list[int]) -> pd.DataFrame:
         flush=True,
     )
 
-    data = pd.read_csv(
-        INPUT_PANEL_PATH,
-        usecols=read_columns,
-        dtype=column_types,
-        encoding="utf-8-sig",
-    )
+    data = read_panel(INPUT_PANEL_PATH, panel_info, read_columns, column_types)
 
     if data.empty:
         raise ValueError("正式合并面板没有观测。")
@@ -494,7 +453,6 @@ def run_figure2() -> list[Path]:
     """逐窗口估计，保存进度，最后整理结果并绘图。"""
     results, signature = load_progress(
         PROGRESS_PATH,
-        [INPUT_PANEL_PATH, SUMMARY_PATH],
         "图2：公司季度固定效应，原始小数收益率",
     )
 

@@ -18,7 +18,6 @@ from __future__ import annotations
 from pathlib import Path
 import argparse
 import gc
-import json
 import sys
 
 import numpy as np
@@ -45,6 +44,8 @@ PROJECT_ROOT = find_project_root()
 COMMON_DIR = PROJECT_ROOT / "code" / "07_实证分析" / "90_公共模块"
 if str(COMMON_DIR) not in sys.path:
     sys.path.insert(0, str(COMMON_DIR))
+from 读取回归面板 import read_panel, read_panel_info
+
 # 1. 选择本次需要分析的最终面板。
 INPUT_PANEL_PATH = PROJECT_ROOT / (
     "中间结果/04_合并数据/三阶段合并/"
@@ -61,7 +62,7 @@ if __name__ == "__main__":
         "--panel",
         type=Path,
         default=INPUT_PANEL_PATH,
-        help="最终面板文件路径；未指定时使用顶部默认路径。",
+        help="传入独立面板（.parquet）、三表组合摘要（.json）或旧面板（.csv）。",
     )
     parser.add_argument(
         "--ownership-interaction",
@@ -74,33 +75,8 @@ if __name__ == "__main__":
     INCLUDE_OWNERSHIP_INTERACTION = cli_args.ownership_interaction
 
 # 2. 读取与面板同名的口径摘要。
-SUMMARY_PATH = INPUT_PANEL_PATH.with_suffix(".json")
+panel_info = read_panel_info(INPUT_PANEL_PATH)
 
-with SUMMARY_PATH.open(encoding="utf-8") as file:
-    panel_info = json.load(file)
-
-required_fields = {
-    "cue_definition",
-    "cue_label",
-    "industry_top_n",
-    "cue_column",
-    "return_definition",
-    "return_label",
-    "regression_sample_spec",
-    "output_path",
-}
-missing_fields = required_fields - panel_info.keys()
-
-if missing_fields:
-    raise ValueError(
-        f"面板摘要缺少字段：{sorted(missing_fields)}。"
-        "请先用修改后的第三阶段生成对应面板及同名摘要。"
-    )
-
-if Path(panel_info["output_path"]).resolve() != INPUT_PANEL_PATH.resolve():
-    raise ValueError("口径摘要对应的面板与本次选择不一致。")
-
-# 3. 从摘要取得提示口径、被解释变量口径和合并筛样规格。
 CUE_DEFINITION = panel_info["cue_definition"]
 CUE_LABEL = panel_info["cue_label"]
 INDUSTRY_TOP_N = panel_info["industry_top_n"]
@@ -110,13 +86,6 @@ RETURN_DEFINITION = panel_info["return_definition"]
 RETURN_LABEL = panel_info["return_label"]
 
 INPUT_SAMPLE_SPEC = int(panel_info["regression_sample_spec"])
-
-if INPUT_SAMPLE_SPEC not in (5, 6):
-    raise ValueError("无法识别摘要中的合并筛样规格。")
-
-expected_name = f"最终回归面板_筛样规格{INPUT_SAMPLE_SPEC}.csv"
-if INPUT_PANEL_PATH.name != expected_name:
-    raise ValueError("面板文件名与摘要中的筛样规格不一致。")
 
 # 4. 根据本次口径生成结果标识和说明。
 SPEC_ID = (
@@ -690,12 +659,7 @@ def load_selected_main_panel() -> pd.DataFrame:
 
     print(f"正在读取正式合并面板：{INPUT_PANEL_PATH}", flush=True)
 
-    data = pd.read_csv(
-        INPUT_PANEL_PATH,
-        usecols=read_columns,
-        dtype=column_types,
-        encoding="utf-8-sig",
-    )
+    data = read_panel(INPUT_PANEL_PATH, panel_info, read_columns, column_types)
 
     if data.empty:
         raise ValueError("正式合并面板没有观测。")
