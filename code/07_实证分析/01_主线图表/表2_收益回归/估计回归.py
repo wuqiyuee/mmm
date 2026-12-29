@@ -51,9 +51,9 @@ from 读取回归面板 import read_panel, read_panel_info
 
 # 1. 选择本次需要分析的最终面板。
 INPUT_PANEL_PATH = PROJECT_ROOT / (
-    "中间结果/04_合并数据/三阶段合并/"
-    "最终面板/size90/自算标签收益/"
-    "最终回归面板_筛样规格5.csv"
+    "中间结果/04_合并数据/三阶段合并_提示公司原始市值/"
+    "4_最终回归面板/size90/官方标签收益/"
+    "最终回归面板_筛样规格5.parquet"
 )
 
 INCLUDE_OWNERSHIP_INTERACTION = False
