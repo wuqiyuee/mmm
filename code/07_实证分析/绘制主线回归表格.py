@@ -29,7 +29,11 @@ def main() -> list[Path]:
     for name, options in DRAW_TASKS:
         folder, output = task_paths(name, __file__)
         module = _load_module(folder / "绘制表格.py")
-        written.extend(module.main(result_dir=output, **options))
+        if name == "表2_收益回归":
+            # 表2按收益和提示口径分目录，直接读取绘表脚本选定的模型汇总。
+            written.extend(module.main())
+        else:
+            written.extend(module.main(result_dir=output, **options))
     return written
 
 

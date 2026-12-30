@@ -36,10 +36,14 @@ def find_project_root() -> Path:
 
 ROOT = find_project_root()
 
+MODULE_DIR = ROOT / "code" / "07_实证分析" / "90_公共模块"
+if str(MODULE_DIR) not in sys.path:
+    sys.path.insert(0, str(MODULE_DIR))
 MERGE_DIR = ROOT / "code" / "04_合并数据" / "三阶段合并"
 if str(MERGE_DIR) not in sys.path:
     sys.path.insert(0, str(MERGE_DIR))
 
+from 任务入口 import main_result_labels
 from 读取回归面板 import panel_signature, read_panel, read_panel_info
 
 # 1. 选择本次需要分析的最终面板。
@@ -112,32 +116,20 @@ HORIZONS = list(range(1, 51))
 # 仅重画时读取已有回归结果。
 PLOT_ONLY = False
 
-# 按提示口径、被解释变量口径、筛样规格和固定效应版本保存。
+# 相同固定效应和收益口径下，各提示口径的图片放在一起，便于连续浏览。
+RETURN_FOLDER, _, OUTPUT_TAG = main_result_labels(
+    CUE_LABEL, RETURN_LABEL, INPUT_SAMPLE_SPEC,
+    legacy=INPUT_PANEL_PATH.suffix == ".csv",
+)
 OUTPUT_DIR = (
-    ROOT
-    / "图表结果"
-    / "01_主线图表"
-    / CUE_LABEL
-    / RETURN_LABEL
-    / f"合并筛样规格{INPUT_SAMPLE_SPEC}"
-    / "图2_收益动态"
-    / "公司季度固定效应"
+    ROOT / "图表结果" / "01_主线图表" / "图2_收益动态"
+    / "01_公司季度固定效应" / RETURN_FOLDER
 )
-
-OUTPUT_TAG = (
-    f"{CUE_LABEL}_{RETURN_LABEL}"
-    f"_筛样规格{INPUT_SAMPLE_SPEC}"
-)
-RESULT_PATH = OUTPUT_DIR / (
-    f"图2_公司季度固定效应_{OUTPUT_TAG}_回归结果.csv"
-)
-PROGRESS_PATH = OUTPUT_DIR / (
-    f"图2_公司季度固定效应_{OUTPUT_TAG}"
-    "_数行者分段新闻_逐窗口进度.csv"
-)
-OUTPUT_PATH = OUTPUT_DIR / (
-    f"图2_收益动态和长期反转_公司季度固定效应_{OUTPUT_TAG}.png"
-)
+FILE_STEM = f"图2_公司季度固定效应_{OUTPUT_TAG}"
+RESULT_PATH = OUTPUT_DIR / "回归数据" / f"{FILE_STEM}.csv"
+# 进度保存原始小数，正式回归结果使用百分点。
+PROGRESS_PATH = OUTPUT_DIR / "回归数据" / f"{FILE_STEM}_逐窗口进度.csv"
+OUTPUT_PATH = OUTPUT_DIR / "图片" / f"{FILE_STEM}.png"
 
 RESULT_FIELDS = [
     "window", "coef", "se", "ci_low", "ci_high", "nobs"
@@ -326,6 +318,7 @@ def draw_dynamic_figure(table, title, output_path):
     ax.tick_params(direction="out")
 
     fig.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
@@ -451,6 +444,7 @@ def read_figure2_panel(horizons: list[int]) -> pd.DataFrame:
 
 def run_figure2() -> list[Path]:
     """逐窗口估计，保存进度，最后整理结果并绘图。"""
+    RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
     results, signature = load_progress(
         PROGRESS_PATH,
         "图2：公司季度固定效应，原始小数收益率",
@@ -648,8 +642,6 @@ def main(argv=None) -> list[Path]:
             help="读取已有回归结果重新绘图。",
         )
         args = parser.parse_args(argv)
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
     plot_only = (
         PLOT_ONLY

@@ -2,7 +2,7 @@
 
 直接运行时使用顶部选定的模型汇总文件，也可由任务入口传入实际结果路径。
 系数明细根据汇总文件名确定；提示口径、被解释变量口径和筛样规格从结果表读取。
-图片和便携文档按这三个维度分目录保存。
+基准回归的图片和文档与新版数值结果同目录，筛样规格保留在文件名中。
 本脚本不重新估计回归，也不依赖其他表的结果。
 """
 
@@ -29,6 +29,7 @@ COMMON_DIR = PROJECT_ROOT / "code" / "07_实证分析" / "90_公共模块"
 if str(COMMON_DIR) not in sys.path:
     sys.path.insert(0, str(COMMON_DIR))
 
+from 任务入口 import main_result_labels, regression_spec_id
 from 回归表格绘制 import (
     SPEC_ORDER,
     WINDOW_ORDER,
@@ -36,13 +37,12 @@ from 回归表格绘制 import (
     draw_table2_full_two_pages,
     read_result,
 )
-# 选择本次需要绘制的模型汇总结果。
-# 文件名应与估计回归脚本实际生成的模型汇总文件一致。
-SELECTED_SUMMARY_PATH = PROJECT_ROOT / (
-    "图表结果/01_主线图表/"
-    "市值90分位/自算标签收益/"
-    "合并筛样规格5/表2_收益回归/"
-    "表2_模型汇总_市值90分位_自算标签收益_个人365天_数行者分段_允许填充_全期_筛样规格5.csv"
+
+# 默认绘制与估计脚本对应的基准结果，也可通过 --summary 指定原长文件名。
+TABLE2_DIR = PROJECT_ROOT / "图表结果" / "01_主线图表" / "表2_收益回归"
+SELECTED_SUMMARY_PATH = (
+    TABLE2_DIR / "01_官方标签收益" / "市值90分位"
+    / "表2_模型汇总_市值90分位_官方标签收益_规格5.csv"
 )
 
 
@@ -133,17 +133,25 @@ def validate_current_results(summary, details) -> dict:
             f"无法识别合并筛样规格：{summary_sample_spec}。"
         )
 
-    cue_column = str(summary_values["提示变量"])
-    cue_models = set(
-        details.loc[details["变量"].eq(cue_column), model_key]
-        .itertuples(index=False, name=None)
-    )
+    # 公募持股交互与基准估计的口径标识相同，须核对明细中的实际解释变量。
+    if details["变量"].isin(["ior_reg", "cue_x_ior"]).any():
+        raise ValueError("当前绘表入口仅适用于表2基准回归，请选择基准模型汇总。")
 
-    if cue_models != expected_models:
+    cue_column = str(summary_values["提示变量"])
+    cue_rows = details.loc[details["变量"].eq(cue_column)]
+    if len(cue_rows) != len(expected_models):
         raise ValueError(
             f"表2系数明细必须逐模型包含当前提示变量“{cue_column}”。"
             f"{rerun_hint}"
         )
+
+    # 防止同一提示口径的两次估计误配为一套汇总和明细。
+    check_columns = ["系数（百分点）", "聚类标准误（百分点）", "p值", "回归样本量"]
+    summary_rows = summary.rename(columns={"线索系数（百分点）": "系数（百分点）"})
+    summary_check = summary_rows.set_index(model_key)[check_columns].sort_index()
+    detail_check = cue_rows.set_index(model_key)[check_columns].sort_index()
+    if not summary_check.equals(detail_check):
+        raise ValueError("模型汇总与系数明细中的提示结果或样本量不一致，请核对文件配对。")
 
     return {
         "cue_label": str(summary_values["提示口径名称"]),
@@ -206,13 +214,13 @@ def main(
             "模型汇总文件应命名为“表2_模型汇总_口径标识.csv”。"
         )
 
-    output_tag = selected_path.stem[len(prefix):]
+    input_tag = selected_path.stem[len(prefix):]
 
-    if not output_tag:
+    if not input_tag:
         raise ValueError("模型汇总文件名缺少口径标识。")
 
     details_path = selected_path.with_name(
-        f"表2_系数明细_{output_tag}.csv"
+        f"表2_系数明细_{input_tag}.csv"
     )
 
     # 3. 读取两张结果表并核对口径和十二个模型。
@@ -229,29 +237,39 @@ def main(
         details_path,
         [
             "样本", "收益窗口", "规格", "变量", "变量顺序",
-            "系数（百分点）", "聚类标准误（百分点）", "p值",
+            "系数（百分点）", "聚类标准误（百分点）", "p值", "回归样本量",
         ],
     )
 
     result_info = validate_current_results(summary, details)
 
-    if output_tag != result_info["spec_id"]:
-        raise ValueError("结果文件名与表内口径标识不一致。")
-
-    # 4. 根据结果表中的元数据生成图片目录。
+    # 4. 先核对表内完整标识，再接受与其对应的原长文件名或新版短文件名。
     cue_label = result_info["cue_label"]
     return_label = result_info["return_label"]
     sample_spec = result_info["sample_spec"]
-
-    output_dir = (
-        PROJECT_ROOT
-        / "图表结果"
-        / "01_主线图表"
-        / cue_label
-        / return_label
-        / f"合并筛样规格{sample_spec}"
-        / "表2_收益回归"
+    spec_id = regression_spec_id(cue_label, return_label, sample_spec)
+    return_folder, cue_name, output_tag = main_result_labels(
+        cue_label, return_label, sample_spec,
+        legacy=input_tag.endswith("_旧版"),
     )
+    if result_info["spec_id"] != spec_id or input_tag not in (spec_id, output_tag):
+        raise ValueError("结果文件名与表内口径标识不一致。")
+    output_dir = TABLE2_DIR / return_folder / cue_name
+
+    # 迁移前，早期无后缀的结果与当前结果可能具有相同的提示简称。
+    if input_tag == spec_id and cue_label == cue_name:
+        output_tag += "_旧版"
+
+    # 指定其他位置的结果时，避免同名备份覆盖与正式数据配套的图片。
+    for source, filename in (
+        (selected_path, f"表2_模型汇总_{output_tag}.csv"),
+        (details_path, f"表2_系数明细_{output_tag}.csv"),
+    ):
+        target = output_dir / filename
+        if source == target or not target.exists():
+            continue
+        if source.read_bytes() != target.read_bytes():
+            raise ValueError(f"所选文件与目标目录内的结果不同，请核对：{target}")
 
     # 5. 图注使用本次结果对应的口径。
     notes = [
@@ -260,8 +278,7 @@ def main(
             f"合并筛样规格{sample_spec}。"
         ),
         (
-            "剔除前365天个人分析师共同覆盖关系，"
-            "保留提示方金融和房地产公司。"
+            "剔除前365天个人分析师共同覆盖关系。"
         ),
         (
             "新闻：数行者2005—2009年报刊、2010—2025年网络；"
@@ -282,18 +299,10 @@ def main(
     ]
 
     # 6. 沿用原有四项绘图输出。
-    compact = output_dir / (
-        f"table2_收益回归_紧凑版_{output_tag}.png"
-    )
-    pattern_first = output_dir / (
-        f"table2_收益回归_完整系数版_模式公司主样本_{output_tag}.png"
-    )
-    pattern_second = output_dir / (
-        f"table2_收益回归_完整系数版_模式公司主样本_续页_{output_tag}.png"
-    )
-    pattern_pdf = output_dir / (
-        f"table2_收益回归_完整系数版_模式公司主样本_{output_tag}.pdf"
-    )
+    compact = output_dir / f"表2_紧凑版_{output_tag}.png"
+    pattern_first = output_dir / f"表2_完整系数版_{output_tag}.png"
+    pattern_second = output_dir / f"表2_完整系数版_续页_{output_tag}.png"
+    pattern_pdf = output_dir / f"表2_完整系数版_{output_tag}.pdf"
 
     draw_table2_compact(
         summary,

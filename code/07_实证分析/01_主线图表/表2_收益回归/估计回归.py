@@ -47,6 +47,9 @@ if str(COMMON_DIR) not in sys.path:
 MERGE_DIR = PROJECT_ROOT / "code" / "04_合并数据" / "三阶段合并"
 if str(MERGE_DIR) not in sys.path:
     sys.path.insert(0, str(MERGE_DIR))
+
+from 任务入口 import main_result_labels, regression_spec_id
+from 图2图3扩展_日期固定效应回归公共模块 import two_way_cluster_covariance
 from 读取回归面板 import read_panel, read_panel_info
 
 # 1. 选择本次需要分析的最终面板。
@@ -90,12 +93,8 @@ RETURN_LABEL = panel_info["return_label"]
 
 INPUT_SAMPLE_SPEC = int(panel_info["regression_sample_spec"])
 
-# 4. 根据本次口径生成结果标识和说明。
-SPEC_ID = (
-    f"{CUE_LABEL}_{RETURN_LABEL}"
-    "_个人365天_数行者分段_允许填充_全期"
-    f"_筛样规格{INPUT_SAMPLE_SPEC}"
-)
+# 3. 两张结果表内使用完整口径标识，文件名使用下方的简称。
+SPEC_ID = regression_spec_id(CUE_LABEL, RETURN_LABEL, INPUT_SAMPLE_SPEC)
 
 SPEC_DESCRIPTION = (
     f"{CUE_LABEL}提示；被解释变量：{RETURN_LABEL}；"
@@ -137,33 +136,24 @@ OWNERSHIP_COLUMNS = [
 
 IOR_COLUMN = "ior_reg"
 INTERACTION_COLUMN = "cue_x_ior"
-from 图2图3扩展_日期固定效应回归公共模块 import two_way_cluster_covariance
 
 
-# 二、按提示口径、被解释变量口径和筛样规格设置表2输出路径
-OUTPUT_DIR = (
-    PROJECT_ROOT
-    / "图表结果"
-    / "01_主线图表"
-    / CUE_LABEL
-    / RETURN_LABEL
-    / f"合并筛样规格{INPUT_SAMPLE_SPEC}"
-    / "表2_收益回归"
+# 二、基准回归和公募持股交互各用一个任务目录。
+RETURN_FOLDER, CUE_NAME, OUTPUT_TAG = main_result_labels(
+    CUE_LABEL, RETURN_LABEL, INPUT_SAMPLE_SPEC,
+    legacy=INPUT_PANEL_PATH.suffix == ".csv",
 )
-
+TASK_NAME = "表2_收益回归"
 if INCLUDE_OWNERSHIP_INTERACTION:
-    OUTPUT_DIR = OUTPUT_DIR / "公募持股交互"
-    OUTPUT_TAG = f"{SPEC_ID}_公募持股交互"
-else:
-    OUTPUT_TAG = SPEC_ID
+    TASK_NAME = "表2_公募持股交互"
+    OUTPUT_TAG += "_公募持股交互"
 
-TABLE2_RESULTS_PATH = OUTPUT_DIR / (
-    f"表2_模型汇总_{OUTPUT_TAG}.csv"
+OUTPUT_DIR = (
+    PROJECT_ROOT / "图表结果" / "01_主线图表" / TASK_NAME
+    / RETURN_FOLDER / CUE_NAME
 )
-
-TABLE2_COEFFICIENTS_PATH = OUTPUT_DIR / (
-    f"表2_系数明细_{OUTPUT_TAG}.csv"
-)
+TABLE2_RESULTS_PATH = OUTPUT_DIR / f"表2_模型汇总_{OUTPUT_TAG}.csv"
+TABLE2_COEFFICIENTS_PATH = OUTPUT_DIR / f"表2_系数明细_{OUTPUT_TAG}.csv"
 
 
 # 六个回归规格使用本文件上方定义的控制变量。

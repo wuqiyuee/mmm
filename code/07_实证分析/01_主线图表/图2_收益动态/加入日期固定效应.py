@@ -54,6 +54,7 @@ MODULE_DIR = ROOT / "code" / "07_实证分析" / "90_公共模块"
 if str(MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MODULE_DIR))
 
+from 任务入口 import main_result_labels, regression_spec_id
 from 图2图3扩展_日期固定效应回归公共模块 import two_way_cluster_covariance
 
 MERGE_DIR = ROOT / "code" / "04_合并数据" / "三阶段合并"
@@ -111,11 +112,7 @@ INPUT_SAMPLE_SPEC = int(panel_info["regression_sample_spec"])
 # 二、新闻来源及当前研究口径说明。
 NEWS_SOURCE = "datago_segmented"
 
-SPEC_ID = (
-    f"{CUE_LABEL}_{RETURN_LABEL}"
-    "_个人365天_数行者分段_允许填充_全期"
-    f"_筛样规格{INPUT_SAMPLE_SPEC}"
-)
+SPEC_ID = regression_spec_id(CUE_LABEL, RETURN_LABEL, INPUT_SAMPLE_SPEC)
 
 SPEC_DESCRIPTION = (
     f"{CUE_LABEL}提示；被解释变量：{RETURN_LABEL}；"
@@ -162,30 +159,18 @@ import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
 
-# 五、按提示口径、被解释变量口径、筛样规格和固定效应版本保存。
+# 五、同一收益口径下集中存放图片，逐窗结果和续算信息写入回归数据目录。
+RETURN_FOLDER, _, OUTPUT_TAG = main_result_labels(
+    CUE_LABEL, RETURN_LABEL, INPUT_SAMPLE_SPEC,
+    legacy=INPUT_PANEL_PATH.suffix == ".csv",
+)
 OUTPUT_DIR = (
-    ROOT
-    / "图表结果"
-    / "01_主线图表"
-    / CUE_LABEL
-    / RETURN_LABEL
-    / f"合并筛样规格{INPUT_SAMPLE_SPEC}"
-    / "图2_收益动态"
-    / "加入日期固定效应"
+    ROOT / "图表结果" / "01_主线图表" / "图2_收益动态"
+    / "02_加入日期固定效应" / RETURN_FOLDER
 )
-
-OUTPUT_TAG = (
-    f"{CUE_LABEL}_{RETURN_LABEL}"
-    f"_筛样规格{INPUT_SAMPLE_SPEC}"
-)
-
-RESULT_PATH = OUTPUT_DIR / (
-    f"图2_收益动态和长期反转_加入日期固定效应_{OUTPUT_TAG}_结果.csv"
-)
-
-OUTPUT_PATH = OUTPUT_DIR / (
-    f"figure2_收益动态和长期反转_加入日期固定效应_{OUTPUT_TAG}.png"
-)
+FILE_STEM = f"图2_加入日期固定效应_{OUTPUT_TAG}"
+RESULT_PATH = OUTPUT_DIR / "回归数据" / f"{FILE_STEM}.csv"
+OUTPUT_PATH = OUTPUT_DIR / "图片" / f"{FILE_STEM}.png"
 
 
 RESULT_SPECIFICATION = {

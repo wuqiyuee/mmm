@@ -13,6 +13,21 @@ from pathlib import Path
 from typing import Sequence
 
 
+# 编号仅用于图表结果排序，面板摘要和回归结果内仍使用原收益口径名称。
+RETURN_FOLDERS = {
+    "官方标签收益": "01_官方标签收益",
+    "自算标签收益": "02_自算标签收益",
+    "国泰安三因子收益": "03_国泰安三因子收益",
+    "国泰安五因子收益": "04_国泰安五因子收益",
+    "自算三因子收益": "05_自算三因子收益",
+    "自算五因子收益": "06_自算五因子收益",
+    "国泰安三因子CAR": "07_国泰安三因子CAR",
+    "国泰安五因子CAR": "08_国泰安五因子CAR",
+    "自算三因子CAR": "09_自算三因子CAR",
+    "自算五因子CAR": "10_自算五因子CAR",
+}
+
+
 TASKS = {
     "表3_散户订单失衡": {
         "说明": "成交量订单失衡的基准回归；另保留日期固定效应结果的独立绘表能力。",
@@ -76,6 +91,31 @@ def task_paths(task_name: str, source: str | Path) -> tuple[Path, Path]:
     return (
         root / "code" / "07_实证分析" / "01_主线图表" / task_name,
         root / "图表结果" / "01_主线图表" / task_name,
+    )
+
+
+def main_result_labels(
+    cue_label: str, return_label: str, sample_spec: int,
+    *, legacy: bool = False,
+) -> tuple[str, str, str]:
+    """返回表1、表2和图2共用的收益目录、提示简称及文件标签。"""
+    if return_label not in RETURN_FOLDERS:
+        raise ValueError(f"未登记图表结果的收益口径：{return_label}")
+
+    cue_name = cue_label.removesuffix("_提示公司原始市值").removesuffix("_提示公司未清洗")
+    tag = f"{cue_name}_{return_label}_规格{sample_spec}"
+    # 旧文本面板可能与新版共用同一提示名称，单独标记来源版本。
+    if legacy:
+        tag += "_旧版"
+    return RETURN_FOLDERS[return_label], cue_name, tag
+
+
+def regression_spec_id(cue_label: str, return_label: str, sample_spec: int) -> str:
+    """表2和日期固定效应版图2在结果表内保留完整口径标识。"""
+    return (
+        f"{cue_label}_{return_label}"
+        "_个人365天_数行者分段_允许填充_全期"
+        f"_筛样规格{sample_spec}"
     )
 
 

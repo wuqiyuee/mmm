@@ -1,5 +1,4 @@
-"""本脚本由统一任务入口调用，虽然文件名沿用“估计回归.py”，
-实际负责描述性统计、订单失衡回归核对和表格绘图。
+"""表1描述性统计、订单失衡回归核对和表格绘图，可单独运行或由主线入口调用。
 
 输入为模式公司最终回归面板，以及个股订单失衡源表；两表按被提示公司
 与交易日一对一左合并，主面板一行代表一家被提示公司在一个交易日的观测。
@@ -7,17 +6,16 @@
 收益直接使用已缩尾字段，乘100后展示；提示次数与盈余惊喜仅在提示日统计。
 订单失衡在合并后的主样本上缩尾，再按各自完整回归样本及单例剔除口径统计。
 
-输出集中到项目根目录下“图表结果／01_主线图表／表1_描述性统计”，
-保留原图片文件名；控制台继续打印订单失衡回归核对结果。
-只在调用主函数或直接执行时读取面板、估计和绘图；导入本模块不读取面板或写文件。
+图片按收益口径、提示口径分目录，文件名保留筛样规格。
+导入时核对面板摘要，主函数读取数据、打印订单失衡回归核对结果并绘图。
 """
 
 from __future__ import annotations
+
 import argparse
-import json
-from pathlib import Path
 import gc
 import sys
+from pathlib import Path
 
 import pandas as pd
 
@@ -38,15 +36,19 @@ PROJECT_ROOT = find_project_root()
 SHARED_DIR = PROJECT_ROOT / "code" / "07_实证分析" / "90_公共模块"
 if str(SHARED_DIR) not in sys.path:
     sys.path.insert(0, str(SHARED_DIR))
+MERGE_DIR = PROJECT_ROOT / "code" / "04_合并数据" / "三阶段合并"
+if str(MERGE_DIR) not in sys.path:
+    sys.path.insert(0, str(MERGE_DIR))
 
-# 缩尾、统计与实际回归样本统一复用从原综合回归提取的订单失衡计算。
+from 任务入口 import main_result_labels
+from 读取回归面板 import read_panel, read_panel_info
 from 订单失衡估计 import winsorize_1pct, summary_statistics, run_oib_regression
 
 # 1. 选择本次需要分析的最终面板。
 PATTERN_PATH = PROJECT_ROOT / (
-    "中间结果/04_合并数据/三阶段合并/"
-    "最终面板/size90/自算标签收益/"
-    "最终回归面板_筛样规格5.csv"
+    "中间结果/04_合并数据/三阶段合并_提示公司原始市值/"
+    "4_最终回归面板/size90/官方标签收益/"
+    "最终回归面板_筛样规格5.parquet"
 )
 
 # 直接运行时，命令行参数覆盖顶部默认面板路径。
@@ -56,80 +58,39 @@ if __name__ == "__main__":
         "--panel",
         type=Path,
         default=PATTERN_PATH,
-        help="最终面板文件路径；未指定时使用顶部默认路径。",
+        help="传入独立面板（.parquet）、三表组合摘要（.json）或旧面板（.csv）。",
     )
     cli_args = parser.parse_args()
     PATTERN_PATH = cli_args.panel
 
-# 2. 读取与这份面板同名的口径摘要。
-SUMMARY_PATH = PATTERN_PATH.with_suffix(".json")
-
-with SUMMARY_PATH.open(encoding="utf-8") as file:
-    panel_info = json.load(file)
-
-required_fields = {
-    "cue_definition",
-    "cue_label",
-    "industry_top_n",
-    "return_definition",
-    "return_label",
-    "regression_sample_spec",
-    "output_path",
-}
-missing_fields = required_fields - panel_info.keys()
-
-if missing_fields:
-    raise ValueError(
-        f"面板摘要缺少字段：{sorted(missing_fields)}。"
-        "请先用修改后的第三阶段生成对应面板及同名摘要。"
-    )
-
-# 核对摘要是否对应本次选定的面板。
-if Path(panel_info["output_path"]).resolve() != PATTERN_PATH.resolve():
-    raise ValueError("口径摘要对应的面板与本次选择不一致。")
-
-# 3. 直接从摘要取得提示口径和被解释变量口径。
-CUE_DEFINITION = panel_info["cue_definition"]
+# 2. 与表2、图2共用面板摘要及筛样规格校验。
+panel_info = read_panel_info(PATTERN_PATH)
 CUE_LABEL = panel_info["cue_label"]
-INDUSTRY_TOP_N = panel_info["industry_top_n"]
-
-RETURN_DEFINITION = panel_info["return_definition"]
 RETURN_LABEL = panel_info["return_label"]
-
 INPUT_SAMPLE_SPEC = int(panel_info["regression_sample_spec"])
 
-if INPUT_SAMPLE_SPEC not in (5, 6):
-    raise ValueError("无法识别摘要中的合并筛样规格。")
-
-# 4. 核对面板文件名与合并筛样规格。
-expected_name = f"最终回归面板_筛样规格{INPUT_SAMPLE_SPEC}.csv"
-if PATTERN_PATH.name != expected_name:
-    raise ValueError("面板文件名与摘要中的筛样规格不一致。")
-
-# 5. 订单失衡数据来源保持原设置。
+# 3. 订单失衡数据来源。
 OIB_PATH = PROJECT_ROOT / (
     "中间结果/02_变量构造结果/"
     "2交易行为OIB、Avol/OIB_CSMAR_prep.csv"
 )
 
-# 6. 按提示口径、被解释变量口径、合并筛样规格和分析任务组织输出目录。
-OUTPUT_DIR = (
-    PROJECT_ROOT
-    / "图表结果"
-    / "01_主线图表"
-    / CUE_LABEL
-    / RETURN_LABEL
-    / f"合并筛样规格{INPUT_SAMPLE_SPEC}"
-    / "表1_描述性统计"
+# 4. 各提示口径的线索数量与盈余惊喜样本不同，分别保存统计表。
+RETURN_FOLDER, CUE_NAME, OUTPUT_TAG = main_result_labels(
+    CUE_LABEL, RETURN_LABEL, INPUT_SAMPLE_SPEC,
+    legacy=PATTERN_PATH.suffix == ".csv",
 )
-
-TABLE1_IMAGE_PATH = OUTPUT_DIR / "table1_描述性统计.png"
+OUTPUT_DIR = (
+    PROJECT_ROOT / "图表结果" / "01_主线图表" / "表1_描述性统计"
+    / RETURN_FOLDER / CUE_NAME
+)
+TABLE1_IMAGE_PATH = OUTPUT_DIR / f"表1_描述性统计_{OUTPUT_TAG}.png"
 START_YEAR = 2005
 END_YEAR = 2025
 
 
 print("输入面板：", PATTERN_PATH)
-print("口径摘要：", SUMMARY_PATH)
+print("口径摘要：", PATTERN_PATH.with_suffix(".json"))
 print("提示口径：", CUE_LABEL)
 print("被解释变量口径：", RETURN_LABEL)
 print("合并筛样规格：", INPUT_SAMPLE_SPEC)
@@ -219,8 +180,8 @@ def export_table1_image(table, output_path):
     plt.rcParams["axes.unicode_minus"] = False
 
     rows = [
-        ("chAdjreturn_t_tp1_Recall_w_百分比", "特征调整收益率（%），[t, t+1]"),
-        ("chAdjreturn_t_tp10_Recall_w_百分比", "特征调整收益率（%），[t, t+10]"),
+        ("chAdjreturn_t_tp1_Recall_w_百分比", f"{RETURN_LABEL}（%），[t, t+1]"),
+        ("chAdjreturn_t_tp10_Recall_w_百分比", f"{RETURN_LABEL}（%），[t, t+10]"),
         ("OIBvol_avg_t_tp1_w", "小单成交量订单失衡（%），[t, t+1]"),
         ("OIBvol_avg_t_tp10_w", "小单成交量订单失衡（%），[t, t+10]"),
         ("quarterLag1size90plus", "线索事件（cue）"),
@@ -263,7 +224,7 @@ def export_table1_image(table, output_path):
             fontweight="bold", fontproperties=table_font)
     ax.text(
         0.015, 0.875,
-        f"样本：模式公司，{START_YEAR}—{END_YEAR}年；本表为描述性统计，固定效应不适用。",
+        f"模式公司，{START_YEAR}—{END_YEAR}年，{CUE_LABEL}，{RETURN_LABEL}，筛样规格{INPUT_SAMPLE_SPEC}",
         fontsize=10.5, color="#444444", fontproperties=table_font,
     )
 
@@ -305,13 +266,9 @@ def main() -> list[Path]:
     """独立执行表1原有口径的统计与绘图，返回本次输出的图片路径。"""
     # 读取与左合并后仍是“被提示公司×交易日”；缺失订单失衡不会删去主面板行。
     print("读取模式公司最终回归面板……")
-    main = pd.read_csv(
-        PATTERN_PATH,
-        usecols=main_cols,
-        dtype=main_dtype,
-        parse_dates=["Trddt"],
-    )
-
+    main = read_panel(PATTERN_PATH, panel_info, main_cols, main_dtype)
+    # 旧文本面板和列式面板的日期类型可能不同，合并前统一为交易日期。
+    main["Trddt"] = pd.to_datetime(main["Trddt"], errors="raise")
     main["StkcdRecall"] = main["StkcdRecall"].str.strip().str.zfill(6)
 
     if START_YEAR is not None:
