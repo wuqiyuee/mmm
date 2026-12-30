@@ -27,7 +27,7 @@ COMMON_DIR = PROJECT_ROOT / "code" / "07_实证分析" / "90_公共模块"
 if str(COMMON_DIR) not in sys.path:
     sys.path.insert(0, str(COMMON_DIR))
 
-from 回归表格绘制 import draw_table4_extension, read_result
+from 三线表排版工具 import draw_table4_extension, read_result
 
 
 OUTPUT_DIR = PROJECT_ROOT / "图表结果" / "01_主线图表" / "表4_规模异质性"

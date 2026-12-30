@@ -30,7 +30,7 @@ if str(COMMON_DIR) not in sys.path:
     sys.path.insert(0, str(COMMON_DIR))
 
 from 任务入口 import main_result_labels, regression_spec_id
-from 回归表格绘制 import (
+from 三线表排版工具 import (
     SPEC_ORDER,
     WINDOW_ORDER,
     draw_table2_compact,
