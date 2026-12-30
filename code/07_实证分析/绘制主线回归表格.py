@@ -19,7 +19,6 @@ DRAW_TASKS = (
     ("表3_散户订单失衡", {"date_fixed_effects": True}),
     ("表4_规模异质性", {}),
     ("表4_规模异质性", {"date_fixed_effects": True}),
-    ("附表A2_买卖次数订单失衡", {}),
     ("附表A2-A4_日期固定效应", {}),
 )
 
