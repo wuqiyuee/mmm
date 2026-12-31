@@ -3,6 +3,7 @@
 直接读取选定的正式合并面板。
 提示口径、被解释变量口径及合并筛样规格均从面板同名摘要读取。
 回归吸收被提示公司×年度季度固定效应，标准误按被提示公司和交易日期双向聚类。
+与表2规格（5）一致，聚类修正分母为N−29，残差自由度为N−公司季度组数−28。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from linearmodels.iv import AbsorbingLS
+from scipy import stats
 from tqdm.auto import tqdm
 
 
@@ -44,6 +46,7 @@ if str(MERGE_DIR) not in sys.path:
     sys.path.insert(0, str(MERGE_DIR))
 
 from 任务入口 import main_result_labels
+from 图2图3扩展_日期固定效应回归公共模块 import two_way_cluster_coefficient_variance
 from 读取回归面板 import panel_signature, read_panel, read_panel_info
 
 # 1. 选择本次需要分析的最终面板。
@@ -144,6 +147,9 @@ def load_progress(path, curve_name):
         "curve": curve_name,
         "script_hash": hashlib.sha256(
             Path(__file__).read_bytes()
+        ).hexdigest(),
+        "cluster_hash": hashlib.sha256(
+            (MODULE_DIR / "图2图3扩展_日期固定效应回归公共模块.py").read_bytes()
         ).hexdigest(),
         "inputs": panel_signature(INPUT_PANEL_PATH, panel_info),
         "versions": {
@@ -525,7 +531,8 @@ def run_figure2() -> list[Path]:
         )
 
         y = reg[outcome]
-        X = reg[rhs_columns]
+        X = reg[rhs_columns].astype("float64")
+        X.insert(0, "const", 1.0)
         absorb = reg[["firm_yearquarter_fe"]]
 
         # 日期只用于标准误聚类，不作为本版本的固定效应。
@@ -547,18 +554,34 @@ def run_figure2() -> list[Path]:
             absorb=absorb,
         )
 
-        fit = model.fit(
-            cov_type="clustered",
-            clusters=clusters,
-            debiased=True,
+        fit = model.fit(cov_type="unadjusted", debiased=False)
+
+        # 常数项计入聚类修正的29列，固定效应秩已含常数，残差自由度只再扣28个斜率。
+        absorbed = model.absorbed_exog
+        if not absorbed.columns.equals(X.columns) or not fit.params.index.equals(X.columns):
+            raise ValueError(f"窗口{horizon}吸收后的解释变量与原规格不一致。")
+        design = absorbed.to_numpy(dtype="float64", copy=False)
+        cross = design.T @ design
+        condition = float(np.linalg.cond(cross))
+        degrees = len(reg) - reg["firm_yearquarter_fe"].nunique() - len(rhs_columns)
+        if not np.isfinite(condition) or condition >= 1e12 or degrees <= 0:
+            raise ValueError(f"窗口{horizon}解释变量矩阵条件数或残差自由度异常。")
+        variance = two_way_cluster_coefficient_variance(
+            design,
+            fit.wresids.to_numpy(dtype="float64", copy=False),
+            clusters["firm_cluster"].to_numpy(),
+            clusters["date_cluster"].to_numpy(),
+            np.linalg.inv(cross),
+            X.columns.get_loc(CUE_COLUMN),
+            xpx_condition=condition,
         )
-
+        if not np.isfinite(variance) or variance <= 0:
+            raise ValueError(f"窗口{horizon}提示系数的双向聚类方差异常。")
         coefficient = float(fit.params[CUE_COLUMN])
-        standard_error = float(fit.std_errors[CUE_COLUMN])
-        interval = fit.conf_int(level=0.95).loc[CUE_COLUMN]
-
-        lower = float(interval.iloc[0])
-        upper = float(interval.iloc[1])
+        standard_error = float(np.sqrt(variance))
+        radius = stats.t.ppf(0.975, degrees) * standard_error
+        lower = coefficient - radius
+        upper = coefficient + radius
 
         if (
             not np.isfinite([
@@ -586,7 +609,7 @@ def run_figure2() -> list[Path]:
         save_progress(results, PROGRESS_PATH, signature)
 
         # 释放本窗口对象，以及已完成的收益列。
-        del reg, y, X, absorb, clusters, model, fit, interval
+        del reg, y, X, absorb, clusters, model, fit, absorbed, design
         del data[outcome]
         gc.collect()
 
